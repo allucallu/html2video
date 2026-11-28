@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Thermal Receipt Ledger Feed — Thermal Dither Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Locked 4K Canvas Specification (3840x2160, Pure #000000 Screen/Luma Ready)
+  // ---------------------------------------------------------------------------
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 10.0; // seconds, deterministic 20-row seamless loop
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: 1-Bit Thermal Ticker & Dithered Ledger
+  const COL_BG      = '#000000'; // Pure Black (Screen / Add / Luma Matte)
+  const COL_IVORY   = '#F5F5F0'; // Crisp Ivory
+  const COL_CRIMSON = '#FF3B30'; // Signal Crimson (anomaly rows & print head)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  const FONT_MONO = '"JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", monospace';
+
+  // ---------------------------------------------------------------------------
+  // Strong Mechanical Ease-Out (cubic-bezier(0.23, 1, 0.32, 1), Zero Bounce)
+  // ---------------------------------------------------------------------------
+  function cubicBezier(x1, y1, x2, y2) {
+    return function (t) {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      let u = t;
+      for (let i = 0; i < 6; i++) {
+        const inv = 1 - u;
+        const bx = 3 * inv * inv * u * x1 + 3 * inv * u * u * x2 + u * u * u;
+        const dbx = 3 * inv * inv * x1 + 6 * inv * u * (x2 - x1) + 3 * u * u * (1 - x2);
+        if (Math.abs(dbx) < 1e-6) break;
+        u -= (bx - t) / dbx;
+        if (u < 0) u = 0;
+        if (u > 1) u = 1;
+      }
+      const inv = 1 - u;
+      return 3 * inv * inv * u * y1 + 3 * inv * u * u * y2 + u * u * u;
+    };
+  }
+
+  const easeStepperOut = cubicBezier(0.23, 1, 0.32, 1);
+
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1-Bit Ordered Bayer 4x4 Patterns (4x4px crisp dots at 4K)
+  // ---------------------------------------------------------------------------
+  const BAYER_4X4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  function createBayerPattern(color, threshold, dotSize) {
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_BG;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = color;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < threshold) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  }
+
+  const ivoryDitherLight  = createBayerPattern(COL_IVORY, 4, 4);
+  const ivoryDitherMed    = createBayerPattern(COL_IVORY, 8, 4);
+  const ivoryDitherDense  = createBayerPattern(COL_IVORY, 12, 4);
+  const crimsonDitherBg   = createBayerPattern(COL_CRIMSON, 5, 4);
+  const crimsonDitherBar  = createBayerPattern(COL_CRIMSON, 11, 4);
+
+  // ---------------------------------------------------------------------------
+  // Deterministic 20-Row Thermal Ledger Schedule (2 rows/sec = 10.0s exact loop)
+  // Abstract universal financial telemetry (zero brands, tickers, or currencies)
+  // ---------------------------------------------------------------------------
+  const LEDGER_ROWS = [
+    { seq: '01', ch: 'TX-04', px: '418.42', lot: '124', dens: 0.34, anomaly: false },
+    { seq: '02', ch: 'TX-09', px: '418.48', lot: '260', dens: 0.52, anomaly: false },
+    { seq: '03', ch: 'TX-02', px: '418.55', lot: '188', dens: 0.41, anomaly: false },
+    { seq: '04', ch: 'SW-91', px: '418.96', lot: '940', dens: 0.96, anomaly: true  }, // Anomaly 1
+    { seq: '05', ch: 'TX-07', px: '418.88', lot: '312', dens: 0.58, anomaly: false },
+    { seq: '06', ch: 'TX-12', px: '418.74', lot: '145', dens: 0.36, anomaly: false },
+    { seq: '07', ch: 'TX-05', px: '418.62', lot: '420', dens: 0.68, anomaly: false },
+    { seq: '08', ch: 'TX-14', px: '418.50', lot: '215', dens: 0.44, anomaly: false },
+    { seq: '09', ch: 'TX-03', px: '418.38', lot: '378', dens: 0.62, anomaly: false },
+    { seq: '10', ch: 'TX-08', px: '418.26', lot: '190', dens: 0.40, anomaly: false },
+    { seq: '11', ch: 'SW-84', px: '417.78', lot: '885', dens: 0.92, anomaly: true  }, // Anomaly 2
+    { seq: '12', ch: 'TX-01', px: '417.92', lot: '296', dens: 0.55, anomaly: false },
+    { seq: '13', ch: 'TX-11', px: '418.08', lot: '450', dens: 0.72, anomaly: false },
+    { seq: '14', ch: 'TX-06', px: '418.14', lot: '162', dens: 0.38, anomaly: false },
+    { seq: '15', ch: 'TX-15', px: '418.28', lot: '330', dens: 0.60, anomaly: false },
+    { seq: '16', ch: 'TX-04', px: '418.40', lot: '240', dens: 0.48, anomaly: false },
+    { seq: '17', ch: 'SW-97', px: '419.12', lot: '980', dens: 0.98, anomaly: true  }, // Anomaly 3
+    { seq: '18', ch: 'TX-10', px: '418.94', lot: '390', dens: 0.65, anomaly: false },
+    { seq: '19', ch: 'TX-02', px: '418.72', lot: '210', dens: 0.45, anomaly: false },
+    { seq: '20', ch: 'TX-09', px: '418.54', lot: '285', dens: 0.54, anomaly: false }
+  ];
+
+  const NUM_ROWS = LEDGER_ROWS.length;        // 20
+  const STEP_DUR = LOOP_DURATION / NUM_ROWS;  // 0.50s per printed row
+
+  // ---------------------------------------------------------------------------
+  // Layout Geometry at 3840x2160 (Right Side-Column Overlay, Left 65% Clean #000)
+  // ---------------------------------------------------------------------------
+  const TAPE_W = 1140;
+  const TAPE_H = 1880;
+  const TAPE_X = W - 200 - TAPE_W; // 2500 (200px right safe margin)
+  const TAPE_Y = 140;              // 140px top & bottom safe margin
+
+  const PERF_W   = 44; // Left & right thermal perforation margins
+  const INNER_X  = TAPE_X + PERF_W;
+  const INNER_W  = TAPE_W - PERF_W * 2; // 1052
+
+  const HEADER_H = 184;
+  const FOOTER_H = 156;
+  const FEED_Y   = TAPE_Y + HEADER_H;
+  const FEED_H   = TAPE_H - HEADER_H - FOOTER_H; // 1540 (exact 14 visible rows * 110px)
+  const ROW_H    = 110;
+  const VIS_ROWS = 14;
+
+  // Column x-positions inside INNER_X .. INNER_X + INNER_W
+  const C_SEQ_X  = INNER_X + 26;
+  const C_CH_X   = INNER_X + 126;
+  const C_PX_X   = INNER_X + 320;
+  const C_LOT_X  = INNER_X + 540;
+  const C_BAR_X  = INNER_X + 706;
+  const C_BAR_W  = INNER_W - (C_BAR_X - INNER_X) - 26; // 320
+
+  // ---------------------------------------------------------------------------
+  // Drawing Helpers
+  // ---------------------------------------------------------------------------
+  function drawDashedLine(x1, y1, x2, y2, dash, gap, color, lw) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.setLineDash([dash, gap]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSawtoothEdge(x, y, w, toothW, toothH, pointUp) {
+    const count = Math.floor(w / toothW);
+    const actualW = w / count;
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    for (let i = 0; i < count; i++) {
+      const tx = x + i * actualW;
+      ctx.lineTo(tx + actualW * 0.5, pointUp ? y - toothH : y + toothH);
+      ctx.lineTo(tx + actualW, y);
+    }
+    ctx.stroke();
+  }
+
+  function drawPerforations(scrollPx) {
+    const pitch = ROW_H; // 110px exact pitch synced to row feed
+    const offset = scrollPx % pitch;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(TAPE_X, FEED_Y, TAPE_W, FEED_H);
+    ctx.clip();
+
+    const lx = TAPE_X + PERF_W * 0.5;
+    const rx = TAPE_X + TAPE_W - PERF_W * 0.5;
+    const r = 7;
+
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 3;
+    for (let k = -1; k <= VIS_ROWS + 1; k++) {
+      const py = Math.round(FEED_Y + k * pitch - offset + pitch * 0.5);
+      ctx.strokeRect(lx - r, py - r, r * 2, r * 2);
+      ctx.strokeRect(rx - r, py - r, r * 2, r * 2);
+    }
+    ctx.restore();
+  }
+
+  function drawHeader(isAnomalyActive) {
+    const y = TAPE_Y;
+
+    // Top thermal tear-off sawtooth edge
+    drawSawtoothEdge(TAPE_X, y, TAPE_W, 28, 12, true);
+
+    // Status indicator lamp (flashes Signal Crimson when printing an anomaly row)
+    const lx = INNER_X + 24;
+    const ly = y + 36;
+    const ls = 44;
+    ctx.fillStyle = isAnomalyActive ? COL_CRIMSON : COL_BG;
+    ctx.fillRect(lx, ly, ls, ls);
+    ctx.strokeStyle = isAnomalyActive ? COL_CRIMSON : COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(lx, ly, ls, ls);
+
+    ctx.fillStyle = isAnomalyActive ? COL_IVORY : COL_CRIMSON;
+    ctx.fillRect(lx + 14, ly + 14, 16, 16);
+
+    // Title & Subtitle
+    ctx.font = `700 34px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('LEDGER // FEED-02', lx + ls + 24, y + 48);
+
+    ctx.font = `700 20px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText('1-BIT THERMAL AUDIT TAPE  ·  20-CYC', lx + ls + 24, y + 86);
+
+    // Dashed rule separating title from column headers
+    drawDashedLine(INNER_X, y + 122, INNER_X + INNER_W, y + 122, 12, 10, COL_IVORY, 3);
+
+    // Column Header Labels
+    ctx.font = `700 20px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const colY = y + 154;
+    ctx.fillText('SEQ', C_SEQ_X, colY);
+    ctx.fillText('CHAN', C_CH_X, colY);
+    ctx.fillText('INDEX', C_PX_X, colY);
+    ctx.fillText('LOT', C_LOT_X, colY);
+    ctx.fillText('1-BIT DENSITY', C_BAR_X, colY);
+
+    // Solid bottom rule of header
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(INNER_X, y + HEADER_H);
+    ctx.lineTo(INNER_X + INNER_W, y + HEADER_H);
+    ctx.stroke();
+  }
+
+  function drawLedgerRow(row, y, revealFrac) {
+    const midY = y + ROW_H * 0.5;
+    const isAnom = row.anomaly;
+
+    // Optional Clip-Path horizontal typewriter reveal on the newest incoming row
+    ctx.save();
+    if (revealFrac < 0.999) {
+      const clipW = Math.round(INNER_W * revealFrac);
+      ctx.beginPath();
+      ctx.rect(INNER_X, y, clipW, ROW_H);
+      ctx.clip();
+    }
+
+    // Anomaly row: crisp 1-bit Signal Crimson Bayer dither backdrop
+    if (isAnom) {
+      ctx.fillStyle = crimsonDitherBg;
+      ctx.fillRect(INNER_X + 6, y + 8, INNER_W - 12, ROW_H - 16);
+      ctx.strokeStyle = COL_CRIMSON;
+      ctx.lineWidth = 3.5;
+      ctx.strokeRect(INNER_X + 6, y + 8, INNER_W - 12, ROW_H - 16);
+    }
+
+    // Group divider every 5 rows
+    if (parseInt(row.seq, 10) % 5 === 1 && !isAnom) {
+      drawDashedLine(INNER_X + 16, y + 2, INNER_X + INNER_W - 16, y + 2, 10, 10, COL_IVORY, 2.5);
+    }
+
+    // Crisp black backing pills behind text on anomaly rows so 1-bit legibility stays 100%
+    if (isAnom) {
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(C_SEQ_X - 8, midY - 24, 650, 48);
+    }
+
+    // 1. Sequence Number (#01..#20)
+    ctx.font = `700 28px ${FONT_MONO}`;
+    ctx.fillStyle = isAnom ? COL_CRIMSON : COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`#${row.seq}`, C_SEQ_X, midY + 2);
+
+    // 2. Abstract Channel Code
+    ctx.fillStyle = isAnom ? COL_CRIMSON : COL_IVORY;
+    ctx.fillText(row.ch, C_CH_X, midY + 2);
+
+    // 3. Tabular Price Index
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText(row.px, C_PX_X, midY + 2);
+
+    // 4. Tabular Lot Volume
+    ctx.fillStyle = isAnom ? COL_CRIMSON : COL_IVORY;
+    ctx.fillText(row.lot, C_LOT_X, midY + 2);
+
+    // 5. 1-Bit Bayer Dither Density Bar
+    const barH = 34;
+    const barY = midY - barH * 0.5;
+    const fillW = Math.round(row.dens * C_BAR_W);
+
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(C_BAR_X, barY, C_BAR_W, barH);
+
+    // Select discrete Bayer dither pattern based on density tier
+    let pat = ivoryDitherLight;
+    if (isAnom) {
+      pat = crimsonDitherBar;
+    } else if (row.dens >= 0.65) {
+      pat = ivoryDitherDense;
+    } else if (row.dens >= 0.46) {
+      pat = ivoryDitherMed;
+    }
+
+    ctx.fillStyle = pat;
+    ctx.fillRect(C_BAR_X, barY, fillW, barH);
+
+    // Crisp bar frame
+    ctx.strokeStyle = isAnom ? COL_CRIMSON : COL_IVORY;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(C_BAR_X, barY, C_BAR_W, barH);
+
+    // Leading end-cap tick inside bar
+    ctx.fillStyle = isAnom ? COL_CRIMSON : COL_IVORY;
+    ctx.fillRect(C_BAR_X + fillW - 4, barY, 4, barH);
+
+    ctx.restore();
+  }
+
+  function drawFooter(t, activeRow, printHeadFrac) {
+    const fy = FEED_Y + FEED_H;
+
+    // Solid top rule (thermal print-head platen bar)
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(INNER_X, fy);
+    ctx.lineTo(INNER_X + INNER_W, fy);
+    ctx.stroke();
+
+    // Traveling Thermal Print-Head Carriage (sweeps left -> right during typewriter reveal)
+    const headX = Math.round(INNER_X + printHeadFrac * (INNER_W - 24));
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.fillRect(headX, fy - 12, 24, 24);
+
+    // Bottom 1-Bit Deterministic Checksum Barcode Strip (pure visual thermal texture)
+    const bcX = INNER_X + 24;
+    const bcY = fy + 32;
+    const bcH = 56;
+    const bcW = 540;
+    const bars = 42;
+    const bw = bcW / bars;
+    const seqNum = parseInt(activeRow.seq, 10);
+
+    for (let b = 0; b < bars; b++) {
+      // Deterministic bit pattern modulated by active row sequence
+      const hash = ((b * 17 + seqNum * 13 + 7) ^ (b * 5)) & 7;
+      if (hash < 4) {
+        ctx.fillStyle = (b === (seqNum * 2) % bars) ? COL_CRIMSON : COL_IVORY;
+        ctx.fillRect(Math.round(bcX + b * bw), bcY, Math.max(4, Math.round(bw * 0.65)), bcH);
+      }
+    }
+
+    // Right Serial & Cycle Counter
+    ctx.font = `700 28px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`ROW ${activeRow.seq}/20`, INNER_X + INNER_W - 24, fy + 48);
+
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = activeRow.anomaly ? COL_CRIMSON : COL_IVORY;
+    ctx.fillText(activeRow.anomaly ? 'ALERT // SWEEP' : 'TDL-02 // OK', INNER_X + INNER_W - 24, fy + 86);
+
+    // Bottom thermal tear-off sawtooth edge
+    drawSawtoothEdge(TAPE_X, TAPE_Y + TAPE_H, TAPE_W, 28, 12, false);
+  }
+
+  function drawFrameWalls() {
+    // Crisp solid outer vertical walls + inner dashed perforation lines
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(TAPE_X, TAPE_Y); ctx.lineTo(TAPE_X, TAPE_Y + TAPE_H);
+    ctx.moveTo(TAPE_X + TAPE_W, TAPE_Y); ctx.lineTo(TAPE_X + TAPE_W, TAPE_Y + TAPE_H);
+    ctx.stroke();
+
+    drawDashedLine(INNER_X, TAPE_Y, INNER_X, TAPE_Y + TAPE_H, 12, 10, COL_IVORY, 2.5);
+    drawDashedLine(INNER_X + INNER_W, TAPE_Y, INNER_X + INNER_W, TAPE_Y + TAPE_H, 12, 10, COL_IVORY, 2.5);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+    // Stepper motor timing: 20 discrete steps in 10.0s (0.50s per row)
+    const stepIdx = Math.floor(t / STEP_DUR) % NUM_ROWS; // 0 .. 19
+    const localT  = t - stepIdx * STEP_DUR;              // 0 .. 0.50s
+
+    // Phase 1 (0.00..0.22s): Paper jumps up 1 row via strong ease-out
+    const jumpP = easeStepperOut(clamp01(localT / 0.22));
+    // Phase 2 (0.14..0.44s): Newest bottom row prints left -> right (Typewriter / Clip-path)
+    const printP = clamp01((localT - 0.14) / 0.30);
+
+    const activeRow = LEDGER_ROWS[(stepIdx + VIS_ROWS - 1) % NUM_ROWS];
+
+    // 1. Solid Pure Black Background (#000000)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Clipped Scrolling Thermal Receipt Window
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(INNER_X, FEED_Y, INNER_W, FEED_H);
+    ctx.clip();
+
+    // Draw VIS_ROWS + 1 rows so top row exits cleanly while bottom row enters smoothly
+    const yShift = (1 - jumpP) * ROW_H; // starts +110px lower, snaps cleanly to 0px
+    for (let k = -1; k < VIS_ROWS; k++) {
+      const dataIdx = ((stepIdx + k) % NUM_ROWS + NUM_ROWS) % NUM_ROWS;
+      const rowData = LEDGER_ROWS[dataIdx];
+      const ry = Math.round(FEED_Y + k * ROW_H + yShift);
+      const isNewest = (k === VIS_ROWS - 1);
+      drawLedgerRow(rowData, ry, isNewest ? printP : 1);
+    }
+    ctx.restore();
+
+    // 3. Synchronized Perforations, Header, Footer & Frame Walls
+    const totalScrollPx = (stepIdx + jumpP) * ROW_H;
+    drawPerforations(totalScrollPx);
+    drawHeader(activeRow.anomaly);
+    drawFooter(t, activeRow, printP);
+    drawFrameWalls();
+  }
+
+  // Expose deterministic hooks for HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const params = new URLSearchParams(window.location.search);
+  const fixedT = params.get('t');
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (fixedT !== null && !Number.isNaN(parseFloat(fixedT))) {
+    render(parseFloat(fixedT));
+  } else if (reducedMotion) {
+    render(0.45);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

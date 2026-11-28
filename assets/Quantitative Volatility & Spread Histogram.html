@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Quantitative Volatility & Spread Histogram — Market Flow Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Resolution & Scaling (1920x1080 logical space; auto-scales to 3840x2160 4K)
+  // ---------------------------------------------------------------------------
+  const BASE_W = 1920;
+  const BASE_H = 1080;
+  const LOOP_DURATION = 12.0; // seconds, deterministic seamless loop
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: Industrial Split-Flap & Neo-Brutalist Grid (Zero Green)
+  const COL_BG       = '#00FF00'; // Solid Chroma Key
+  const COL_CARBON   = '#141414'; // Carbon Matte
+  const COL_CARBON_2 = '#1E1E1D'; // Upper flap tone
+  const COL_CARBON_3 = '#0B0B0B'; // Recessed hinge slot
+  const COL_BONE     = '#EAE7DF'; // Warm Bone
+  const COL_BONE_DIM = '#D6D2C7'; // Secondary rail
+  const COL_SLOT     = '#DFDBD0'; // Inactive brick slot fill
+  const COL_RULE     = '#BDB8AB'; // Opaque hairline
+  const COL_ORANGE   = '#FF4D00'; // International Safety Orange
+  const COL_ORANGE_D = '#CC3D00'; // Shaded orange flap
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function detectInitialScale() {
+    const params = new URLSearchParams(window.location.search);
+    const resParam = (params.get('res') || '').toLowerCase();
+    if (resParam === '4k' || resParam === '2160') return 2;
+    if (resParam === '1080' || resParam === 'hd') return 1;
+    if (window.innerWidth > 2200 || window.innerHeight > 1240) return 2;
+    return 1;
+  }
+
+  function setResolution(w, h) {
+    const targetW = Math.max(640, Math.round(w));
+    const targetH = Math.max(360, Math.round(h));
+    canvas.width = targetW;
+    canvas.height = targetH;
+    renderScale = targetW / BASE_W;
+  }
+
+  setResolution(BASE_W * detectInitialScale(), BASE_H * detectInitialScale());
+
+  // ---------------------------------------------------------------------------
+  // Mechanical Easing Curves (Zero Bounce)
+  // ---------------------------------------------------------------------------
+  function cubicBezier(x1, y1, x2, y2) {
+    return function (t) {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      let u = t;
+      for (let i = 0; i < 6; i++) {
+        const inv = 1 - u;
+        const bx = 3 * inv * inv * u * x1 + 3 * inv * u * u * x2 + u * u * u;
+        const dbx = 3 * inv * inv * x1 + 6 * inv * u * (x2 - x1) + 3 * u * u * (1 - x2);
+        if (Math.abs(dbx) < 1e-6) break;
+        u -= (bx - t) / dbx;
+        if (u < 0) u = 0;
+        if (u > 1) u = 1;
+      }
+      const inv = 1 - u;
+      return 3 * inv * inv * u * y1 + 3 * inv * u * u * y2 + u * u * u;
+    };
+  }
+
+  const easeFlapDrop = cubicBezier(0.55, 0.055, 0.675, 0.19);
+  const easeFlapLand = cubicBezier(0.16, 1, 0.3, 1);
+
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Periodic Volatility Wave (24 Columns x 16 Discrete Bricks)
+  // ---------------------------------------------------------------------------
+  const NUM_COLS = 24;
+  const NUM_ROWS = 16;
+  const THRESHOLD_BRICKS = 12; // 12/16 = 75% threshold line
+  const SWEEP_DUR = 6.0;       // 2 complete linear sweeps per 12.0s loop
+
+  function evalColAmplitude(colIdx, phase) {
+    // Integer harmonic frequencies -> 100% seamless loop at phase 0 and 2PI
+    const w1 = 0.25 * Math.sin(phase - colIdx * 0.36);
+    const w2 = 0.17 * Math.sin(2 * phase + colIdx * 0.54 - 0.8);
+    const w3 = 0.09 * Math.cos(3 * phase - colIdx * 0.28 + 0.4);
+    // Static architectural envelope so center-right & center-left peaks breathe nicely
+    const env = 0.50 + 0.06 * Math.sin((colIdx / (NUM_COLS - 1)) * Math.PI);
+    return clamp01(env + w1 + w2 + w3);
+  }
+
+  function evalColBricks(colIdx, phase) {
+    const amp = evalColAmplitude(colIdx, phase);
+    return Math.max(2, Math.min(NUM_ROWS, Math.round(amp * NUM_ROWS)));
+  }
+
+  function evalColReadout(colIdx, phase) {
+    const amp = evalColAmplitude(colIdx, phase);
+    const val = Math.max(12, Math.min(99, Math.round(amp * 98)));
+    return String(val).padStart(2, '0');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layout Geometry (1920x1080 Logical Space, Generous Safe Margins)
+  // ---------------------------------------------------------------------------
+  const BOARD_X = 120;
+  const BOARD_Y = 84;
+  const BOARD_W = 1680;
+  const BOARD_H = 912;
+  const PAD     = 16;
+
+  const INNER_X = BOARD_X + PAD;
+  const INNER_Y = BOARD_Y + PAD;
+  const INNER_W = BOARD_W - PAD * 2; // 1648
+  const INNER_H = BOARD_H - PAD * 2; // 880
+
+  const HEADER_H = 114;
+  const FOOTER_H = 68;
+  const CHART_H  = INNER_H - HEADER_H - FOOTER_H; // 698
+
+  const AXIS_W   = 96;
+  const CHART_X  = INNER_X + AXIS_W;
+  const CHART_Y  = INNER_Y + HEADER_H;
+  const CHART_W  = INNER_W - AXIS_W; // 1552
+
+  const MATRIX_PAD_X = 28;
+  const MATRIX_PAD_T = 44;
+  const MATRIX_PAD_B = 28;
+  const MATRIX_X = CHART_X + MATRIX_PAD_X;
+  const MATRIX_Y = CHART_Y + MATRIX_PAD_T;
+  const MATRIX_W = CHART_W - MATRIX_PAD_X * 2; // 1496
+  const MATRIX_H = CHART_H - MATRIX_PAD_T - MATRIX_PAD_B; // 626
+
+  const FONT_MONO = '"JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", monospace';
+
+  // ---------------------------------------------------------------------------
+  // Shared Industrial Primitives
+  // ---------------------------------------------------------------------------
+  function drawCornerNotches(x, y, w, h, len, color, lw) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+    ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+    ctx.moveTo(x + w, y + h - len); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w - len, y + h);
+    ctx.moveTo(x + len, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + h - len);
+    ctx.stroke();
+  }
+
+  function drawSplitFlapTile(x, y, w, h, oldChar, newChar, flipP, isAccent, fontSize) {
+    const midY = y + h * 0.5;
+    const isFlipping = (oldChar !== newChar && flipP > 0 && flipP < 1);
+    const charShown = (flipP >= 1) ? newChar : oldChar;
+
+    const bgMain  = isAccent ? COL_ORANGE : COL_CARBON;
+    const bgTop   = isAccent ? '#FF5E17'  : COL_CARBON_2;
+    const bgShade = isAccent ? COL_ORANGE_D : '#0D0D0D';
+    const fgColor = COL_BONE;
+
+    ctx.fillStyle = COL_CARBON_3;
+    ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
+
+    function drawHalf(char, half, fillBg, scaleY, shadeFactor) {
+      ctx.save();
+      if (half === 'top') {
+        ctx.beginPath();
+        ctx.rect(x, y, w, h * 0.5 - 1);
+        ctx.clip();
+      } else {
+        ctx.beginPath();
+        ctx.rect(x, midY + 1, w, h * 0.5 - 1);
+        ctx.clip();
+      }
+
+      ctx.translate(x + w * 0.5, midY);
+      ctx.scale(1, scaleY);
+      ctx.translate(-(x + w * 0.5), -midY);
+
+      ctx.fillStyle = fillBg;
+      ctx.fillRect(x, y, w, h);
+
+      if (shadeFactor > 0.01) {
+        ctx.fillStyle = `rgba(0, 0, 0, ${shadeFactor.toFixed(3)})`;
+        ctx.fillRect(x, y, w, h);
+      }
+
+      ctx.font = `700 ${fontSize}px ${FONT_MONO}`;
+      ctx.fillStyle = fgColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(char, x + w * 0.5, midY + 2);
+      ctx.restore();
+    }
+
+    if (!isFlipping) {
+      drawHalf(charShown, 'top', bgTop, 1, 0);
+      drawHalf(charShown, 'bottom', bgMain, 1, 0);
+    } else if (flipP < 0.5) {
+      const u = easeFlapDrop(flipP * 2);
+      const scaleY = Math.max(0.02, Math.cos(u * Math.PI * 0.5));
+      drawHalf(newChar, 'top', bgTop, 1, 0.22 * (1 - u));
+      drawHalf(oldChar, 'bottom', bgMain, 1, 0);
+      drawHalf(oldChar, 'top', bgTop, scaleY, 0.42 * u);
+    } else {
+      const u = easeFlapLand((flipP - 0.5) * 2);
+      const scaleY = Math.max(0.02, Math.sin(u * Math.PI * 0.5));
+      drawHalf(newChar, 'top', bgTop, 1, 0);
+      drawHalf(oldChar, 'bottom', bgMain, 1, 0.35 * (1 - u));
+      drawHalf(newChar, 'bottom', bgShade, scaleY, 0.30 * (1 - u));
+    }
+
+    const hingeH = h >= 44 ? 2 : 1.5;
+    const pinW = h >= 44 ? 3 : 2;
+    const pinH = h >= 44 ? 8 : 5;
+    ctx.fillStyle = COL_CARBON_3;
+    ctx.fillRect(x, midY - hingeH * 0.5, w, hingeH);
+
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(x, midY - pinH * 0.5, pinW, pinH);
+    ctx.fillRect(x + w - pinW, midY - pinH * 0.5, pinW, pinH);
+
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section Renderers
+  // ---------------------------------------------------------------------------
+  function drawOuterHousing() {
+    ctx.fillStyle = COL_CARBON;
+    ctx.fillRect(BOARD_X + 12, BOARD_Y + 12, BOARD_W, BOARD_H);
+
+    ctx.fillStyle = COL_BONE;
+    ctx.fillRect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H);
+
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H);
+
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(INNER_X, INNER_Y, INNER_W, INNER_H);
+
+    drawCornerNotches(BOARD_X + 6, BOARD_Y + 6, BOARD_W - 12, BOARD_H - 12, 14, COL_CARBON, 2);
+  }
+
+  function drawHeader(scanCol, prevVal, currVal, flipP, isAlert, breachCount) {
+    const y = INNER_Y;
+    const h = HEADER_H;
+
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(INNER_X, y, INNER_W, h);
+
+    // Left Status Lamp Block (alerts brightly when scanned column breaches threshold)
+    const lampX = INNER_X + 24;
+    const lampY = y + (h - 46) * 0.5;
+    const lampS = 46;
+    ctx.fillStyle = isAlert ? COL_ORANGE : COL_CARBON;
+    ctx.fillRect(lampX, lampY, lampS, lampS);
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(lampX, lampY, lampS, lampS);
+
+    // Inner status square core
+    ctx.fillStyle = isAlert ? COL_BONE : COL_ORANGE;
+    ctx.fillRect(lampX + 15, lampY + 15, 16, 16);
+
+    // Title & Technical Subtitle (language-neutral, no brand/currency)
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CARBON;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('VOLATILITY // HISTOGRAM', lampX + lampS + 20, y + 43);
+
+    ctx.font = `700 14px ${FONT_MONO}`;
+    ctx.fillStyle = '#57544D';
+    ctx.fillText('24-CH DISCRETE MATRIX  ·  THR 75', lampX + lampS + 20, y + 72);
+
+    // Center-Right Breach Counter Pill Module
+    const midDivX = INNER_X + 820;
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(midDivX, y);
+    ctx.lineTo(midDivX, y + h);
+    ctx.stroke();
+
+    ctx.font = `700 14px ${FONT_MONO}`;
+    ctx.fillStyle = '#57544D';
+    ctx.textAlign = 'left';
+    ctx.fillText('BREACH CH', midDivX + 24, y + 36);
+
+    // 8 mini mechanical indicator pips representing live threshold breach count
+    const maxPips = 8;
+    const pipW = 24;
+    const pipH = 26;
+    const pipGap = 6;
+    const pipStartX = midDivX + 24;
+    const pipY = y + 54;
+    const activePips = Math.min(maxPips, breachCount);
+    for (let p = 0; p < maxPips; p++) {
+      const px = pipStartX + p * (pipW + pipGap);
+      ctx.fillStyle = p < activePips ? COL_ORANGE : COL_BONE;
+      ctx.fillRect(px, pipY, pipW, pipH);
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(px, pipY, pipW, pipH);
+    }
+
+    // Right Split-Flap Peak / Live Scan Readout Module
+    const rightDivX = INNER_X + INNER_W - 420;
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(rightDivX, y);
+    ctx.lineTo(rightDivX, y + h);
+    ctx.stroke();
+
+    ctx.font = `700 14px ${FONT_MONO}`;
+    ctx.fillStyle = '#57544D';
+    ctx.textAlign = 'left';
+    ctx.fillText('SCAN CH', rightDivX + 24, y + 38);
+
+    ctx.font = `700 28px ${FONT_MONO}`;
+    ctx.fillStyle = isAlert ? COL_ORANGE : COL_CARBON;
+    ctx.fillText(String(scanCol + 1).padStart(2, '0'), rightDivX + 24, y + 72);
+
+    // 2-Digit Split-Flap Readout + "%" unit plate
+    const sfW = 58;
+    const sfH = 74;
+    const sfGap = 7;
+    const sfX = INNER_X + INNER_W - 210;
+    const sfY = y + (h - sfH) * 0.5;
+
+    for (let c = 0; c < 2; c++) {
+      const fp = clamp01((flipP - c * 0.12) / 0.88);
+      drawSplitFlapTile(
+        sfX + c * (sfW + sfGap),
+        sfY,
+        sfW,
+        sfH,
+        prevVal[c],
+        currVal[c],
+        fp,
+        isAlert,
+        44
+      );
+    }
+
+    const unitX = sfX + 2 * (sfW + sfGap);
+    ctx.fillStyle = COL_BONE;
+    ctx.fillRect(unitX, sfY, 44, sfH);
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(unitX, sfY, 44, sfH);
+    ctx.font = `700 24px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CARBON;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('%', unitX + 22, sfY + sfH * 0.5 + 1);
+
+    // Bottom border of header
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(INNER_X, y + h);
+    ctx.lineTo(INNER_X + INNER_W, y + h);
+    ctx.stroke();
+  }
+
+  function drawHistogramMatrix(t, phase) {
+    // 1. Left Y-Axis Calibration Rail
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(INNER_X, CHART_Y, AXIS_W, CHART_H);
+
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(CHART_X, CHART_Y);
+    ctx.lineTo(CHART_X, CHART_Y + CHART_H);
+    ctx.stroke();
+
+    // Brick dimensions inside MATRIX_W x MATRIX_H
+    const colGap   = 12;
+    const rowGap   = 7;
+    const colW     = (MATRIX_W - (NUM_COLS - 1) * colGap) / NUM_COLS;
+    const brickH   = (MATRIX_H - (NUM_ROWS - 1) * rowGap) / NUM_ROWS;
+
+    // Y-axis ticks & horizontal reference lines at 0, 25, 50, 75 (Threshold), 100
+    const yMarks = [
+      { row: 0,  label: '00',  isThr: false },
+      { row: 4,  label: '25',  isThr: false },
+      { row: 8,  label: '50',  isThr: false },
+      { row: 12, label: '75',  isThr: true  },
+      { row: 16, label: '100', isThr: false }
+    ];
+
+    for (let m = 0; m < yMarks.length; m++) {
+      const mk = yMarks[m];
+      const ly = Math.round(MATRIX_Y + MATRIX_H - (mk.row / NUM_ROWS) * MATRIX_H);
+
+      // Tick mark on left axis
+      ctx.strokeStyle = mk.isThr ? COL_ORANGE : COL_CARBON;
+      ctx.lineWidth   = mk.isThr ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(CHART_X - 16, ly);
+      ctx.lineTo(CHART_X, ly);
+      ctx.stroke();
+
+      // Axis numeric label
+      ctx.font = `700 16px ${FONT_MONO}`;
+      ctx.fillStyle = mk.isThr ? COL_ORANGE : COL_CARBON;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(mk.label, CHART_X - 24, ly + 1);
+
+      // Subtle horizontal guide line across chart
+      if (!mk.isThr && mk.row > 0 && mk.row < NUM_ROWS) {
+        ctx.strokeStyle = COL_RULE;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(CHART_X, ly);
+        ctx.lineTo(INNER_X + INNER_W, ly);
+        ctx.stroke();
+      }
+    }
+
+    // Compute exact linear crosshair position (2 full sweeps / 12s)
+    const sweepFrac = (t % SWEEP_DUR) / SWEEP_DUR; // 0 .. 1
+    const scanFloat = sweepFrac * NUM_COLS;        // 0 .. 24
+    const scanCol   = Math.floor(scanFloat) % NUM_COLS;
+    const scanX     = MATRIX_X + sweepFrac * MATRIX_W;
+
+    // 2. Draw 24 Columns x 16 Stacked Discrete Bricks
+    let breachCount = 0;
+    const peakTips = [];
+
+    for (let c = 0; c < NUM_COLS; c++) {
+      const cx = Math.round(MATRIX_X + c * (colW + colGap));
+      const bw = Math.round(colW);
+      const activeBricks = evalColBricks(c, phase);
+      const isScanned = (c === scanCol);
+      const isBreaching = (activeBricks > THRESHOLD_BRICKS);
+      if (isBreaching) breachCount++;
+
+      // Subtle column backdrop highlight under active scanner column
+      if (isScanned) {
+        ctx.fillStyle = '#E2DED3';
+        ctx.fillRect(cx - 5, MATRIX_Y - 12, bw + 10, MATRIX_H + 24);
+      }
+
+      for (let r = 0; r < NUM_ROWS; r++) {
+        // r = 0 is bottom brick, r = 15 is top brick
+        const by = Math.round(MATRIX_Y + MATRIX_H - (r + 1) * brickH - r * rowGap);
+        const bh = Math.round(brickH);
+        const isActive = r < activeBricks;
+        const isAboveThr = r >= THRESHOLD_BRICKS;
+
+        if (!isActive) {
+          ctx.fillStyle = COL_SLOT;
+          ctx.fillRect(cx, by, bw, bh);
+          ctx.strokeStyle = '#CFCAC0';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(cx, by, bw, bh);
+        } else {
+          const fill = isAboveThr ? COL_ORANGE : COL_CARBON;
+          ctx.fillStyle = fill;
+          ctx.fillRect(cx, by, bw, bh);
+
+          // Crisp mechanical bevel notch on top brick of each column
+          if (r === activeBricks - 1) {
+            ctx.fillStyle = isScanned ? COL_ORANGE : COL_BONE;
+            ctx.fillRect(cx + 4, by + 4, bw - 8, 4);
+          }
+
+          ctx.strokeStyle = COL_CARBON;
+          ctx.lineWidth = 1.8;
+          ctx.strokeRect(cx, by, bw, bh);
+        }
+      }
+
+      // Record top edge center for crisp peak envelope trace
+      const topY = Math.round(MATRIX_Y + MATRIX_H - activeBricks * brickH - (activeBricks - 1) * rowGap);
+      peakTips.push({ x: cx + bw * 0.5, y: topY - 6, breached: isBreaching });
+    }
+
+    // 3. Horizontal Safety Orange Threshold Line (exactly between brick 11 and 12 = 75%)
+    const thrY = Math.round(MATRIX_Y + MATRIX_H - THRESHOLD_BRICKS * (brickH + rowGap) + rowGap * 0.5);
+    ctx.strokeStyle = COL_ORANGE;
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(CHART_X, thrY);
+    ctx.lineTo(INNER_X + INNER_W, thrY);
+    ctx.stroke();
+
+    // Solid Threshold Tag Plate on right margin
+    const tagW = 86;
+    const tagH = 26;
+    const tagX = INNER_X + INNER_W - tagW - 14;
+    const tagY = thrY - tagH - 6;
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(tagX, tagY, tagW, tagH);
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(tagX, tagY, tagW, tagH);
+    ctx.font = `700 13px ${FONT_MONO}`;
+    ctx.fillStyle = COL_BONE;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('THR // 75', tagX + tagW * 0.5, tagY + tagH * 0.5 + 1);
+
+    // 4. Vertical Linear Crosshair Scanner
+    const sx = Math.round(scanX);
+    ctx.strokeStyle = COL_ORANGE;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(sx, CHART_Y);
+    ctx.lineTo(sx, CHART_Y + CHART_H);
+    ctx.stroke();
+
+    // Top & bottom vernier clamps on scanner line
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(sx - 9, CHART_Y, 18, 10);
+    ctx.fillRect(sx - 9, CHART_Y + CHART_H - 10, 18, 10);
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(sx - 9, CHART_Y, 18, 10);
+    ctx.strokeRect(sx - 9, CHART_Y + CHART_H - 10, 18, 10);
+
+    // Target reticle square on active scanned column's peak
+    const activePeak = peakTips[scanCol];
+    ctx.fillStyle = COL_BONE;
+    ctx.fillRect(Math.round(activePeak.x - 7), Math.round(activePeak.y - 7), 14, 14);
+    ctx.strokeStyle = COL_ORANGE;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(Math.round(activePeak.x - 7), Math.round(activePeak.y - 7), 14, 14);
+
+    return { scanCol, breachCount, colW, colGap, sweepFrac };
+  }
+
+  function drawFooter(scanCol, colW, colGap, sweepFrac) {
+    const y = INNER_Y + INNER_H - FOOTER_H;
+    const h = FOOTER_H;
+
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(INNER_X, y, INNER_W, h);
+
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(INNER_X, y);
+    ctx.lineTo(INNER_X + INNER_W, y);
+    ctx.moveTo(CHART_X, y);
+    ctx.lineTo(CHART_X, y + h);
+    ctx.stroke();
+
+    // Left serial tag in axis column
+    ctx.font = `700 14px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CARBON;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('VH-04', INNER_X + AXIS_W * 0.5, y + h * 0.5 + 1);
+
+    // 24 Column Index Numbers aligned precisely under each histogram column
+    for (let c = 0; c < NUM_COLS; c++) {
+      const cx = Math.round(MATRIX_X + c * (colW + colGap) + colW * 0.5);
+      const isActive = (c === scanCol);
+
+      if (isActive) {
+        ctx.fillStyle = COL_CARBON;
+        ctx.fillRect(cx - 18, y + 12, 36, 28);
+        ctx.fillStyle = COL_ORANGE;
+        ctx.fillRect(cx - 18, y + 40, 36, 5);
+      }
+
+      ctx.font = `700 14px ${FONT_MONO}`;
+      ctx.fillStyle = isActive ? COL_BONE : COL_CARBON;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(c + 1).padStart(2, '0'), cx, y + 27);
+    }
+
+    // Bottom linear sweep rail under column numbers
+    const railY = y + h - 10;
+    ctx.fillStyle = COL_RULE;
+    ctx.fillRect(MATRIX_X, railY, MATRIX_W, 4);
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(MATRIX_X, railY, Math.round(sweepFrac * MATRIX_W), 4);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // 1. Solid Chroma Key Background (#00FF00)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, BASE_W, BASE_H);
+
+    // 2. Industrial Housing
+    drawOuterHousing();
+
+    // 3. 24-Column Discrete Brick Histogram & Linear Crosshair
+    const info = drawHistogramMatrix(t, phase);
+
+    // 4. Stepped Split-Flap Readout synced to column boundaries (0.25s per column)
+    const stepDur = SWEEP_DUR / NUM_COLS; // 0.25s
+    const localStepT = t % stepDur;
+    const flipP = clamp01(localStepT / 0.18);
+
+    // Evaluate phase at start of current step & previous step for exact deterministic flip
+    const stepStartT = t - localStepT;
+    const prevStepT  = ((stepStartT - stepDur) % LOOP_DURATION + LOOP_DURATION) % LOOP_DURATION;
+    const prevCol    = (info.scanCol - 1 + NUM_COLS) % NUM_COLS;
+
+    const currVal = evalColReadout(info.scanCol, (stepStartT / LOOP_DURATION) * TAU);
+    const prevVal = evalColReadout(prevCol, (prevStepT / LOOP_DURATION) * TAU);
+    const isAlert = evalColBricks(info.scanCol, phase) > THRESHOLD_BRICKS;
+
+    drawHeader(info.scanCol, prevVal, currVal, flipP, isAlert, info.breachCount);
+    drawFooter(info.scanCol, info.colW, info.colGap, info.sweepFrac);
+  }
+
+  // Expose deterministic hooks for HTML-to-video capture & 4K rendering
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setResolution = setResolution;
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

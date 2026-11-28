@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Split-Flap Order Book Matrix — Market Flow Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Resolution & Scaling (1920x1080 logical space; auto-scales to 3840x2160 4K)
+  // ---------------------------------------------------------------------------
+  const BASE_W = 1920;
+  const BASE_H = 1080;
+  const LOOP_DURATION = 12.0; // seconds, deterministic seamless loop
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: Industrial Split-Flap & Neo-Brutalist Grid (Zero Green)
+  const COL_BG       = '#00FF00'; // Solid Chroma Key
+  const COL_CARBON   = '#141414'; // Carbon Matte (structure, flaps, borders)
+  const COL_CARBON_2 = '#1E1E1D'; // Subtle upper-flap mechanical tone
+  const COL_CARBON_3 = '#0B0B0B'; // Recessed hinge slot / deep crevice
+  const COL_BONE     = '#EAE7DF'; // Warm Bone (housing, numerals, light blocks)
+  const COL_BONE_DIM = '#D6D2C7'; // Subtle recessed rail surface
+  const COL_RULE     = '#B8B3A6'; // Opaque calibration grid hairline on bone
+  const COL_ORANGE   = '#FF4D00'; // International Safety Orange (dominant flow)
+  const COL_ORANGE_D = '#CC3D00'; // Shaded flap tone during orange flip
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function detectInitialScale() {
+    const params = new URLSearchParams(window.location.search);
+    const resParam = (params.get('res') || '').toLowerCase();
+    if (resParam === '4k' || resParam === '2160') return 2;
+    if (resParam === '1080' || resParam === 'hd') return 1;
+    if (window.innerWidth > 2200 || window.innerHeight > 1240) return 2;
+    return 1;
+  }
+
+  function setResolution(w, h) {
+    const targetW = Math.max(640, Math.round(w));
+    const targetH = Math.max(360, Math.round(h));
+    canvas.width = targetW;
+    canvas.height = targetH;
+    renderScale = targetW / BASE_W;
+  }
+
+  setResolution(BASE_W * detectInitialScale(), BASE_H * detectInitialScale());
+
+  // ---------------------------------------------------------------------------
+  // Easing Functions (Emil Kowalski / Industrial Mechanical Curves, Zero Bounce)
+  // ---------------------------------------------------------------------------
+  // Strong ease-out: cubic-bezier(0.23, 1, 0.32, 1) approximation via exact solver
+  function cubicBezier(x1, y1, x2, y2) {
+    return function (t) {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      // Newton-Raphson solve for parameter u where BezierX(u) = t
+      let u = t;
+      for (let i = 0; i < 6; i++) {
+        const inv = 1 - u;
+        const bx = 3 * inv * inv * u * x1 + 3 * inv * u * u * x2 + u * u * u;
+        const dbx = 3 * inv * inv * x1 + 6 * inv * u * (x2 - x1) + 3 * u * u * (1 - x2);
+        if (Math.abs(dbx) < 1e-6) break;
+        u -= (bx - t) / dbx;
+        if (u < 0) u = 0;
+        if (u > 1) u = 1;
+      }
+      const inv = 1 - u;
+      return 3 * inv * inv * u * y1 + 3 * inv * u * u * y2 + u * u * u;
+    };
+  }
+
+  const easeOutStrong = cubicBezier(0.23, 1, 0.32, 1);
+  const easeInOutMech = cubicBezier(0.77, 0, 0.175, 1);
+  const easeFlapDrop  = cubicBezier(0.55, 0.055, 0.675, 0.19); // Gravity accelerate
+  const easeFlapLand  = cubicBezier(0.16, 1, 0.3, 1);          // Crisp mechanical settle
+
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Deterministic 4-State Order Book Schedule (8 Rows: 4 Ask + 4 Bid)
+  // Abstract universal market indices (no brand, ticker, or currency text)
+  // ---------------------------------------------------------------------------
+  const STATES = [
+    {
+      // State 0: Balanced-Ask Heavy
+      spread: '0.14',
+      imbalance: 0.56, // 0..1 (fraction Bid pressure)
+      rows: [
+        { idx: '01', side: 'A', price: '418.92', vol: '314', depth: 0.36 },
+        { idx: '02', side: 'A', price: '418.76', vol: '528', depth: 0.58 },
+        { idx: '03', side: 'A', price: '418.60', vol: '892', depth: 0.92 }, // Dominant
+        { idx: '04', side: 'A', price: '418.48', vol: '410', depth: 0.44 },
+        { idx: '05', side: 'B', price: '418.34', vol: '645', depth: 0.68 },
+        { idx: '06', side: 'B', price: '418.20', vol: '780', depth: 0.81 },
+        { idx: '07', side: 'B', price: '418.04', vol: '496', depth: 0.52 },
+        { idx: '08', side: 'B', price: '417.88', vol: '285', depth: 0.31 }
+      ]
+    },
+    {
+      // State 1: Bid Surge & Liquidity Sweep Upward
+      spread: '0.08',
+      imbalance: 0.72,
+      rows: [
+        { idx: '01', side: 'A', price: '419.18', vol: '442', depth: 0.48 },
+        { idx: '02', side: 'A', price: '419.02', vol: '386', depth: 0.41 },
+        { idx: '03', side: 'A', price: '418.86', vol: '615', depth: 0.64 },
+        { idx: '04', side: 'A', price: '418.72', vol: '294', depth: 0.32 },
+        { idx: '05', side: 'B', price: '418.64', vol: '948', depth: 0.96 }, // Dominant
+        { idx: '06', side: 'B', price: '418.50', vol: '712', depth: 0.74 },
+        { idx: '07', side: 'B', price: '418.36', vol: '530', depth: 0.56 },
+        { idx: '08', side: 'B', price: '418.18', vol: '390', depth: 0.42 }
+      ]
+    },
+    {
+      // State 2: Spread Widening & Upper Resistance Wall
+      spread: '0.26',
+      imbalance: 0.34,
+      rows: [
+        { idx: '01', side: 'A', price: '419.44', vol: '736', depth: 0.77 },
+        { idx: '02', side: 'A', price: '419.28', vol: '964', depth: 0.98 }, // Dominant
+        { idx: '03', side: 'A', price: '419.10', vol: '688', depth: 0.72 },
+        { idx: '04', side: 'A', price: '418.96', vol: '512', depth: 0.54 },
+        { idx: '05', side: 'B', price: '418.70', vol: '348', depth: 0.38 },
+        { idx: '06', side: 'B', price: '418.52', vol: '475', depth: 0.50 },
+        { idx: '07', side: 'B', price: '418.34', vol: '620', depth: 0.65 },
+        { idx: '08', side: 'B', price: '418.12', vol: '418', depth: 0.45 }
+      ]
+    },
+    {
+      // State 3: Deep Bid Absorption & Mean Reversion
+      spread: '0.18',
+      imbalance: 0.63,
+      rows: [
+        { idx: '01', side: 'A', price: '419.06', vol: '504', depth: 0.53 },
+        { idx: '02', side: 'A', price: '418.90', vol: '640', depth: 0.67 },
+        { idx: '03', side: 'A', price: '418.74', vol: '462', depth: 0.49 },
+        { idx: '04', side: 'A', price: '418.58', vol: '328', depth: 0.35 },
+        { idx: '05', side: 'B', price: '418.40', vol: '574', depth: 0.60 },
+        { idx: '06', side: 'B', price: '418.24', vol: '818', depth: 0.85 },
+        { idx: '07', side: 'B', price: '418.08', vol: '916', depth: 0.94 }, // Dominant
+        { idx: '08', side: 'B', price: '417.92', vol: '482', depth: 0.51 }
+      ]
+    }
+  ];
+
+  // Precompute dominant row index for each state
+  const DOMINANT_ROW = STATES.map((st) => {
+    let bestI = 0;
+    let bestD = -1;
+    for (let i = 0; i < st.rows.length; i++) {
+      if (st.rows[i].depth > bestD) {
+        bestD = st.rows[i].depth;
+        bestI = i;
+      }
+    }
+    return bestI;
+  });
+
+  // 4 transitions evenly spaced inside the 12s loop:
+  // t=0.5s: S0 -> S1 | t=3.5s: S1 -> S2 | t=6.5s: S2 -> S3 | t=9.5s: S3 -> S0
+  // At t=0.0s and t=12.0s, all rows are 100% settled in S0 -> exact seamless loop!
+  const TRANSITION_STARTS = [0.5, 3.5, 6.5, 9.5];
+  const ROW_STAGGER = 0.08;    // 80ms cascade top -> bottom
+  const DIGIT_STAGGER = 0.032; // 32ms cascade left -> right per digit
+  const FLIP_DUR = 0.30;       // 300ms mechanical split-flap drop + land
+  const BAR_DUR = 0.48;        // 480ms continuity depth bar shift
+
+  function getActiveTransition(t) {
+    // Returns { fromIdx, toIdx, localT } where localT is seconds since transition start
+    // Before 0.5s, we are settled in State 0 (from S3 -> S0 completed long ago)
+    for (let i = TRANSITION_STARTS.length - 1; i >= 0; i--) {
+      if (t >= TRANSITION_STARTS[i]) {
+        const fromIdx = i;
+        const toIdx = (i + 1) % STATES.length;
+        return { fromIdx, toIdx, localT: t - TRANSITION_STARTS[i], stepIdx: i };
+      }
+    }
+    return { fromIdx: 3, toIdx: 0, localT: t + (LOOP_DURATION - TRANSITION_STARTS[3]), stepIdx: 3 };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layout Geometry (1920x1080 Logical Space, Generous Safe Margins)
+  // ---------------------------------------------------------------------------
+  const BOARD_X = 120;
+  const BOARD_Y = 84;
+  const BOARD_W = 1680;
+  const BOARD_H = 912;
+  const PAD     = 16;
+
+  const INNER_X = BOARD_X + PAD;
+  const INNER_Y = BOARD_Y + PAD;
+  const INNER_W = BOARD_W - PAD * 2; // 1648
+  const INNER_H = BOARD_H - PAD * 2; // 880
+
+  const HEADER_H = 74;
+  const ROW_H    = 88;
+  const MID_H    = 52;
+  const FOOTER_H = 50;
+
+  // Column widths inside INNER_W (1648 total)
+  const COL_IDX_W   = 114;
+  const COL_PRICE_W = 396;
+  const COL_VOL_W   = 222;
+  const COL_DEPTH_W = INNER_W - COL_IDX_W - COL_PRICE_W - COL_VOL_W; // 916
+
+  const COL_IDX_X   = INNER_X;
+  const COL_PRICE_X = COL_IDX_X + COL_IDX_W;
+  const COL_VOL_X   = COL_PRICE_X + COL_PRICE_W;
+  const COL_DEPTH_X = COL_VOL_X + COL_VOL_W;
+
+  const FONT_MONO = '"JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", monospace';
+  const FONT_SANS = '"Inter", "Helvetica Neue", "Arial", sans-serif';
+
+  // ---------------------------------------------------------------------------
+  // Drawing Primitives
+  // ---------------------------------------------------------------------------
+  function drawTriangle(cx, cy, size, direction, fill) {
+    ctx.beginPath();
+    if (direction === 'down') {
+      ctx.moveTo(cx - size, cy - size * 0.62);
+      ctx.lineTo(cx + size, cy - size * 0.62);
+      ctx.lineTo(cx, cy + size * 0.72);
+    } else {
+      ctx.moveTo(cx - size, cy + size * 0.62);
+      ctx.lineTo(cx + size, cy + size * 0.62);
+      ctx.lineTo(cx, cy - size * 0.72);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+
+  function drawCornerNotches(x, y, w, h, len, color, lw) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    // Top-left
+    ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+    // Top-right
+    ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+    // Bottom-right
+    ctx.moveTo(x + w, y + h - len); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w - len, y + h);
+    // Bottom-left
+    ctx.moveTo(x + len, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + h - len);
+    ctx.stroke();
+  }
+
+  // Draw one mechanical Split-Flap character tile with true 3D hinged flip
+  function drawSplitFlapTile(x, y, w, h, oldChar, newChar, flipP, isAccent, fontSize) {
+    const midY = y + h * 0.5;
+    const isFlipping = (oldChar !== newChar && flipP > 0 && flipP < 1);
+    const charShown = (flipP >= 1) ? newChar : oldChar;
+
+    const bgMain  = isAccent ? COL_ORANGE : COL_CARBON;
+    const bgTop   = isAccent ? '#FF5E17'  : COL_CARBON_2;
+    const bgShade = isAccent ? COL_ORANGE_D : '#0D0D0D';
+    const fgColor = COL_BONE;
+
+    // Outer recessed mechanical socket
+    ctx.fillStyle = COL_CARBON_3;
+    ctx.fillRect(x - 1, y - 1, w + 2, h + 2);
+
+    // Helper to draw either top half or bottom half of a character clipped cleanly
+    function drawHalf(char, half, fillBg, scaleY, shadeFactor) {
+      ctx.save();
+      if (half === 'top') {
+        ctx.beginPath();
+        ctx.rect(x, y, w, h * 0.5 - 1);
+        ctx.clip();
+      } else {
+        ctx.beginPath();
+        ctx.rect(x, midY + 1, w, h * 0.5 - 1);
+        ctx.clip();
+      }
+
+      // Apply hinged 3D-like vertical foreshortening around midY
+      ctx.translate(x + w * 0.5, midY);
+      ctx.scale(1, scaleY);
+      ctx.translate(-(x + w * 0.5), -midY);
+
+      ctx.fillStyle = fillBg;
+      ctx.fillRect(x, y, w, h);
+
+      // Subtle mechanical crease shadow when tilted
+      if (shadeFactor > 0.01) {
+        ctx.fillStyle = `rgba(0, 0, 0, ${shadeFactor.toFixed(3)})`;
+        ctx.fillRect(x, y, w, h);
+      }
+
+      ctx.font = `700 ${fontSize}px ${FONT_MONO}`;
+      ctx.fillStyle = fgColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(char, x + w * 0.5, midY + 2);
+      ctx.restore();
+    }
+
+    if (!isFlipping) {
+      // Static settled tile
+      drawHalf(charShown, 'top', bgTop, 1, 0);
+      drawHalf(charShown, 'bottom', bgMain, 1, 0);
+    } else if (flipP < 0.5) {
+      // First half: top of NEW sits behind; top of OLD folds down toward hinge
+      const u = easeFlapDrop(flipP * 2); // 0 -> 1
+      const scaleY = Math.max(0.02, Math.cos(u * Math.PI * 0.5));
+      drawHalf(newChar, 'top', bgTop, 1, 0.22 * (1 - u));
+      drawHalf(oldChar, 'bottom', bgMain, 1, 0);
+      // Folding top flap of oldChar
+      drawHalf(oldChar, 'top', bgTop, scaleY, 0.42 * u);
+    } else {
+      // Second half: top of NEW visible; bottom of OLD behind; bottom of NEW unfolds down
+      const u = easeFlapLand((flipP - 0.5) * 2); // 0 -> 1
+      const scaleY = Math.max(0.02, Math.sin(u * Math.PI * 0.5));
+      drawHalf(newChar, 'top', bgTop, 1, 0);
+      drawHalf(oldChar, 'bottom', bgMain, 1, 0.35 * (1 - u));
+      // Unfolding bottom flap of newChar
+      drawHalf(newChar, 'bottom', bgShade, scaleY, 0.30 * (1 - u));
+    }
+
+    // Crisp horizontal mechanical hinge gap & metal pin notches (proportional to tile size)
+    const hingeH = h >= 44 ? 2 : 1.5;
+    const pinW = h >= 44 ? 3 : 2;
+    const pinH = h >= 44 ? 8 : 5;
+    ctx.fillStyle = COL_CARBON_3;
+    ctx.fillRect(x, midY - hingeH * 0.5, w, hingeH);
+
+    // Side hinge pins (industrial detail)
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(x, midY - pinH * 0.5, pinW, pinH);
+    ctx.fillRect(x + w - pinW, midY - pinH * 0.5, pinW, pinH);
+
+    // Crisp tile border
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  // Draw a small decimal separator block between integer & fractional split-flaps
+  function drawDecimalDivider(x, y, w, h) {
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+
+    // Solid square decimal point near lower baseline
+    const dotSize = 7;
+    ctx.fillStyle = COL_CARBON;
+    ctx.fillRect(
+      Math.round(x + (w - dotSize) * 0.5),
+      Math.round(y + h * 0.72 - dotSize * 0.5),
+      dotSize,
+      dotSize
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Section Renderers
+  // ---------------------------------------------------------------------------
+  function drawOuterHousing() {
+    // 1. Neo-Brutalist hard architectural offset shadow (100% opaque -> clean Chroma Key)
+    ctx.fillStyle = COL_CARBON;
+    ctx.fillRect(BOARD_X + 12, BOARD_Y + 12, BOARD_W, BOARD_H);
+
+    // 2. Main Warm Bone housing plate
+    ctx.fillStyle = COL_BONE;
+    ctx.fillRect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H);
+
+    // 3. Outer border
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H);
+
+    // 4. Inner structural compartment border
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(INNER_X, INNER_Y, INNER_W, INNER_H);
+
+    // 5. Dieter Rams industrial corner registration ticks in bezel margin
+    drawCornerNotches(BOARD_X + 6, BOARD_Y + 6, BOARD_W - 12, BOARD_H - 12, 14, COL_CARBON, 2);
+  }
+
+  function drawHeaderBar(activeStateIdx, pulseIntensity) {
+    const y = INNER_Y;
+    const h = HEADER_H;
+
+    // Header fill
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(INNER_X, y, INNER_W, h);
+
+    // Left Status Block (Safety Orange mechanical indicator + index label)
+    const statusBoxW = 28;
+    const statusBoxH = 28;
+    const sbx = COL_IDX_X + 18;
+    const sby = y + (h - statusBoxH) * 0.5;
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(sbx, sby, statusBoxW, statusBoxH);
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(sbx, sby, statusBoxW, statusBoxH);
+
+    // Inner bright pulse core when wave lands
+    if (pulseIntensity > 0.05) {
+      const core = Math.round(10 * pulseIntensity);
+      ctx.fillStyle = COL_BONE;
+      ctx.fillRect(
+        sbx + (statusBoxW - core) * 0.5,
+        sby + (statusBoxH - core) * 0.5,
+        core,
+        core
+      );
+    }
+
+    ctx.font = `700 18px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CARBON;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('IDX', sbx + statusBoxW + 14, y + h * 0.5 + 1);
+
+    // Column Header Labels (abstract, crisp, tabular)
+    ctx.font = `700 16px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CARBON;
+    ctx.textAlign = 'left';
+    ctx.fillText('LEVEL // SPLIT-FLAP', COL_PRICE_X + 20, y + h * 0.5 + 1);
+    ctx.fillText('QTY // LOT', COL_VOL_X + 20, y + h * 0.5 + 1);
+
+    // Depth Matrix Header + Scale Ticks (00 .. 100)
+    ctx.fillText('LIQUIDITY DEPTH MATRIX', COL_DEPTH_X + 24, y + 25);
+
+    const barLeft = COL_DEPTH_X + 24;
+    const barRight = INNER_X + INNER_W - 180;
+    const barSpan = barRight - barLeft;
+    const scaleY = y + 54;
+
+    ctx.font = `700 13px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    for (let k = 0; k <= 4; k++) {
+      const frac = k / 4;
+      const tx = Math.round(barLeft + frac * barSpan);
+      ctx.fillStyle = COL_CARBON;
+      ctx.textAlign = k === 0 ? 'left' : (k === 4 ? 'right' : 'center');
+      ctx.fillText(String(k * 25).padStart(2, '0'), tx, scaleY);
+
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tx, y + h - 8);
+      ctx.lineTo(tx, y + h);
+      ctx.stroke();
+    }
+
+    // Right 4-State Cycle Indicator Blocks (shows deterministic 4-phase rhythm)
+    const cycleX = INNER_X + INNER_W - 146;
+    const cycleY = y + (h - 24) * 0.5;
+    for (let s = 0; s < 4; s++) {
+      const bx = cycleX + s * 32;
+      const isCur = (s === activeStateIdx);
+      ctx.fillStyle = isCur ? COL_ORANGE : COL_BONE;
+      ctx.fillRect(bx, cycleY, 24, 24);
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx, cycleY, 24, 24);
+
+      ctx.font = `700 13px ${FONT_MONO}`;
+      ctx.fillStyle = isCur ? COL_BONE : COL_CARBON;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(s + 1), bx + 12, cycleY + 13);
+    }
+
+    // Header vertical dividers & bottom rule
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(COL_PRICE_X, y); ctx.lineTo(COL_PRICE_X, y + h);
+    ctx.moveTo(COL_VOL_X, y);   ctx.lineTo(COL_VOL_X, y + h);
+    ctx.moveTo(COL_DEPTH_X, y); ctx.lineTo(COL_DEPTH_X, y + h);
+    ctx.moveTo(INNER_X, y + h); ctx.lineTo(INNER_X + INNER_W, y + h);
+    ctx.stroke();
+  }
+
+  function drawMidSpreadRail(fromState, toState, localT, phase) {
+    const y = INNER_Y + HEADER_H + 4 * ROW_H;
+    const h = MID_H;
+
+    // Solid Carbon Matte mechanical divider bar
+    ctx.fillStyle = COL_CARBON;
+    ctx.fillRect(INNER_X, y, INNER_W, h);
+
+    // Left spread tag
+    ctx.font = `700 15px ${FONT_MONO}`;
+    ctx.fillStyle = COL_BONE;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('MID-SPREAD', COL_IDX_X + 18, y + h * 0.5 + 1);
+
+    // Mini 4-char split-flap spread readout aligned with Price column
+    const spDelay = 3.5 * ROW_STAGGER;
+    const spLeft = COL_PRICE_X + 20;
+    const tileW = 28;
+    const tileH = 34;
+    const tileGap = 4;
+    const ty = y + (h - tileH) * 0.5;
+
+    let cursorX = spLeft;
+    for (let c = 0; c < fromState.spread.length; c++) {
+      const chOld = fromState.spread[c];
+      const chNew = toState.spread[c];
+      if (chOld === '.') {
+        ctx.fillStyle = COL_BONE;
+        ctx.fillRect(cursorX + 4, ty + tileH - 9, 5, 5);
+        cursorX += 13;
+      } else {
+        const p = clamp01((localT - (spDelay + c * 0.03)) / 0.26);
+        drawSplitFlapTile(cursorX, ty, tileW, tileH, chOld, chNew, p, true, 22);
+        cursorX += tileW + tileGap;
+      }
+    }
+
+    // Center micro-equilibrium gauge spanning Depth column
+    const gaugeX = COL_DEPTH_X + 24;
+    const gaugeW = INNER_W - (COL_DEPTH_X - INNER_X) - 180;
+    const gaugeMidY = y + h * 0.5;
+
+    // Track line & precision ticks
+    ctx.strokeStyle = COL_BONE_DIM;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(gaugeX, gaugeMidY);
+    ctx.lineTo(gaugeX + gaugeW, gaugeMidY);
+    ctx.stroke();
+
+    const numTicks = 24;
+    for (let k = 0; k <= numTicks; k++) {
+      const tx = gaugeX + (k / numTicks) * gaugeW;
+      const isMajor = (k % 6 === 0);
+      const tickH = isMajor ? 14 : 6;
+      ctx.strokeStyle = isMajor ? COL_BONE : '#66635C';
+      ctx.lineWidth = isMajor ? 2 : 1.2;
+      ctx.beginPath();
+      ctx.moveTo(tx, gaugeMidY - tickH * 0.5);
+      ctx.lineTo(tx, gaugeMidY + tickH * 0.5);
+      ctx.stroke();
+    }
+
+    // Interpolated imbalance slider + continuous subtle 4-cycle periodic micro-tremor
+    const imbP = easeInOutMech(clamp01((localT - 0.12) / 0.65));
+    const baseImb = fromState.imbalance + (toState.imbalance - fromState.imbalance) * imbP;
+    const microOsc = 0.012 * Math.sin(phase * 4); // 4 full cycles/12s -> 0 at t=0 and t=12
+    const clampedImb = clamp01(baseImb + microOsc);
+    const markerX = gaugeX + clampedImb * gaugeW;
+
+    // Sliding Safety Orange mechanical vernier cursor
+    const cursorW = 16;
+    const cursorH = 26;
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(Math.round(markerX - cursorW * 0.5), Math.round(gaugeMidY - cursorH * 0.5), cursorW, cursorH);
+    ctx.fillStyle = COL_BONE;
+    ctx.fillRect(Math.round(markerX - 1), Math.round(gaugeMidY - cursorH * 0.5 + 4), 2, cursorH - 8);
+
+    // Right numeric ratio readout (tabular)
+    const pct = Math.round(clampedImb * 100);
+    ctx.font = `700 16px ${FONT_MONO}`;
+    ctx.fillStyle = COL_BONE;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${String(pct).padStart(2, '0')}/${String(100 - pct).padStart(2, '0')}`, INNER_X + INNER_W - 24, gaugeMidY + 1);
+  }
+
+  function drawOrderRows(fromState, toState, fromDom, toDom, localT, phase) {
+    const barLeft = COL_DEPTH_X + 24;
+    const barRight = INNER_X + INNER_W - 180;
+    const barMaxW = barRight - barLeft;
+
+    // First draw vertical calibration gridlines across all Ask & Bid depth areas
+    const askTopY = INNER_Y + HEADER_H;
+    const askH = 4 * ROW_H;
+    const bidTopY = askTopY + askH + MID_H;
+    const bidH = 4 * ROW_H;
+
+    for (let k = 0; k <= 4; k++) {
+      const gx = Math.round(barLeft + (k / 4) * barMaxW);
+      ctx.strokeStyle = COL_RULE;
+      ctx.lineWidth = (k === 0 || k === 4) ? 2 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(gx, askTopY); ctx.lineTo(gx, askTopY + askH);
+      ctx.moveTo(gx, bidTopY); ctx.lineTo(gx, bidTopY + bidH);
+      ctx.stroke();
+    }
+
+    // Store right-edge tip coordinates for cumulative depth step-connector
+    const askTips = [];
+    const bidTips = [];
+
+    for (let i = 0; i < 8; i++) {
+      const isBid = i >= 4;
+      const y = isBid
+        ? (INNER_Y + HEADER_H + 4 * ROW_H + MID_H + (i - 4) * ROW_H)
+        : (INNER_Y + HEADER_H + i * ROW_H);
+
+      const rOld = fromState.rows[i];
+      const rNew = toState.rows[i];
+
+      const rowStart = i * ROW_STAGGER;
+      const rowT = localT - rowStart;
+
+      // Dominant accent switches crisply at midpoint of this row's flip wave
+      const isDominant = (rowT >= FLIP_DUR * 0.5) ? (i === toDom) : (i === fromDom);
+
+      // Subtle mechanical pulse right when the dominant row finishes landing
+      let domPulse = 0;
+      if (i === toDom && rowT >= FLIP_DUR * 0.5 && rowT <= FLIP_DUR * 0.5 + 0.55) {
+        const pu = (rowT - FLIP_DUR * 0.5) / 0.55;
+        domPulse = Math.sin(pu * Math.PI) * (1 - pu * 0.35);
+      }
+
+      // Alternating subtle bone tint for clean horizontal scanability
+      if (i % 2 === 1) {
+        ctx.fillStyle = '#E4E0D6';
+        ctx.fillRect(INNER_X, y, COL_DEPTH_X - INNER_X, ROW_H);
+      }
+
+      // --- Column 1: Index & Direction Marker ---
+      if (isDominant) {
+        ctx.fillStyle = COL_ORANGE;
+        ctx.fillRect(COL_IDX_X + 1.5, y + 1.5, COL_IDX_W - 3, ROW_H - 3);
+      }
+
+      ctx.font = `700 22px ${FONT_MONO}`;
+      ctx.fillStyle = isDominant ? COL_BONE : COL_CARBON;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(rNew.idx, COL_IDX_X + 20, y + ROW_H * 0.5 + 1);
+
+      drawTriangle(
+        COL_IDX_X + COL_IDX_W - 28,
+        y + ROW_H * 0.5,
+        8.5,
+        isBid ? 'up' : 'down',
+        isDominant ? COL_BONE : COL_CARBON
+      );
+
+      // --- Column 2: 6-Slot Split-Flap Price Matrix (e.g. "418.92") ---
+      const pTileW = 54;
+      const pTileH = 60;
+      const pGap   = 6;
+      const decW   = 18;
+      const pStartX = COL_PRICE_X + 20;
+      const pStartY = y + (ROW_H - pTileH) * 0.5;
+
+      let px = pStartX;
+      let digitOrder = 0;
+      for (let c = 0; c < rOld.price.length; c++) {
+        const chOld = rOld.price[c];
+        const chNew = rNew.price[c];
+        if (chOld === '.') {
+          drawDecimalDivider(px, pStartY, decW, pTileH);
+          px += decW + pGap;
+        } else {
+          const flipP = clamp01((rowT - digitOrder * DIGIT_STAGGER) / FLIP_DUR);
+          drawSplitFlapTile(px, pStartY, pTileW, pTileH, chOld, chNew, flipP, false, 38);
+          px += pTileW + pGap;
+          digitOrder++;
+        }
+      }
+
+      // --- Column 3: 3-Slot Split-Flap Volume Counter (e.g. "892") ---
+      const vTileW = 52;
+      const vTileH = 60;
+      const vGap   = 6;
+      const vStartX = COL_VOL_X + 20;
+      const vStartY = y + (ROW_H - vTileH) * 0.5;
+
+      for (let c = 0; c < 3; c++) {
+        const chOld = rOld.vol[c];
+        const chNew = rNew.vol[c];
+        const flipP = clamp01((rowT - (digitOrder + c) * DIGIT_STAGGER) / FLIP_DUR);
+        drawSplitFlapTile(
+          vStartX + c * (vTileW + vGap),
+          vStartY,
+          vTileW,
+          vTileH,
+          chOld,
+          chNew,
+          flipP,
+          isDominant,
+          36
+        );
+      }
+
+      // --- Column 4: Modular Liquidity Depth Bar (Continuity Transition) ---
+      const barP = easeOutStrong(clamp01((rowT - 0.06) / BAR_DUR));
+      // Add ultra-subtle deterministic harmonic breathing (4 cycles/12s) so market feels live
+      const microBreath = 0.008 * Math.sin(phase * 4 + i * 0.785);
+      const curDepth = clamp01(rOld.depth + (rNew.depth - rOld.depth) * barP + microBreath);
+
+      const barH = 44;
+      const barY = y + (ROW_H - barH) * 0.5;
+      const barW = Math.max(24, Math.round(curDepth * barMaxW));
+
+      // Recessed track slot behind bar
+      ctx.fillStyle = COL_BONE_DIM;
+      ctx.fillRect(barLeft, barY, barMaxW, barH);
+      ctx.strokeStyle = COL_RULE;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(barLeft, barY, barMaxW, barH);
+
+      // Solid structural depth bar (Carbon Matte, or Safety Orange when dominant)
+      ctx.fillStyle = isDominant ? COL_ORANGE : COL_CARBON;
+      ctx.fillRect(barLeft, barY, barW, barH);
+
+      // Precision vertical modular notches carved along the depth bar (every 36px)
+      const segStep = 36;
+      ctx.fillStyle = COL_BONE;
+      for (let sx = segStep; sx < barW - 8; sx += segStep) {
+        ctx.fillRect(barLeft + sx, barY + barH - 9, 2, 9);
+      }
+
+      // Crisp leading edge cap & pulse highlight when dominant row triggers
+      if (domPulse > 0.02) {
+        const expand = Math.round(domPulse * 5);
+        ctx.strokeStyle = COL_ORANGE;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(barLeft - expand, barY - expand, barW + expand * 2, barH + expand * 2);
+      }
+
+      // Border around active depth bar
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(barLeft, barY, barW, barH);
+
+      // Right-aligned tabular percentage readout in dedicated margin slot
+      const pctVal = Math.round(curDepth * 100);
+      const badgeX = barRight + 22;
+      const badgeW = 132;
+      const badgeH = 38;
+      const badgeY = y + (ROW_H - badgeH) * 0.5;
+
+      ctx.fillStyle = isDominant ? COL_CARBON : COL_BONE_DIM;
+      ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(badgeX, badgeY, badgeW, badgeH);
+
+      // Small orange indicator pip on dominant badge
+      if (isDominant) {
+        ctx.fillStyle = COL_ORANGE;
+        ctx.fillRect(badgeX + 8, badgeY + 11, 8, 16);
+      }
+
+      ctx.font = `700 20px ${FONT_MONO}`;
+      ctx.fillStyle = isDominant ? COL_BONE : COL_CARBON;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${String(pctVal).padStart(2, '0')}%`, badgeX + badgeW - 14, badgeY + badgeH * 0.5 + 1);
+
+      // Record tip for stepped cumulative contour line
+      const tip = { x: barLeft + barW, y: barY + barH * 0.5 };
+      if (isBid) bidTips.push(tip); else askTips.push(tip);
+
+      // Row horizontal separator & vertical column rules
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(INNER_X, y + ROW_H);
+      ctx.lineTo(INNER_X + INNER_W, y + ROW_H);
+      ctx.stroke();
+
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(COL_PRICE_X, y); ctx.lineTo(COL_PRICE_X, y + ROW_H);
+      ctx.moveTo(COL_VOL_X, y);   ctx.lineTo(COL_VOL_X, y + ROW_H);
+      ctx.moveTo(COL_DEPTH_X, y); ctx.lineTo(COL_DEPTH_X, y + ROW_H);
+      ctx.stroke();
+    }
+
+    // Draw crisp orthogonal depth-profile connector lines on Ask & Bid tips
+    function drawTipConnector(tips) {
+      if (tips.length < 2) return;
+      ctx.strokeStyle = COL_ORANGE;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(tips[0].x, tips[0].y);
+      for (let k = 1; k < tips.length; k++) {
+        const midY = (tips[k - 1].y + tips[k].y) * 0.5;
+        ctx.lineTo(tips[k - 1].x, midY);
+        ctx.lineTo(tips[k].x, midY);
+        ctx.lineTo(tips[k].x, tips[k].y);
+      }
+      ctx.stroke();
+
+      // Square precision vertices
+      for (let k = 0; k < tips.length; k++) {
+        ctx.fillStyle = COL_BONE;
+        ctx.fillRect(tips[k].x - 4, tips[k].y - 4, 8, 8);
+        ctx.strokeStyle = COL_CARBON;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(tips[k].x - 4, tips[k].y - 4, 8, 8);
+      }
+    }
+
+    drawTipConnector(askTips);
+    drawTipConnector(bidTips);
+  }
+
+  function drawFooterRail(fromState, toState, localT, phase) {
+    const y = INNER_Y + INNER_H - FOOTER_H;
+    const h = FOOTER_H;
+
+    ctx.fillStyle = COL_BONE_DIM;
+    ctx.fillRect(INNER_X, y, INNER_W, h);
+
+    // Top rule
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(INNER_X, y);
+    ctx.lineTo(INNER_X + INNER_W, y);
+    ctx.stroke();
+
+    // Left mechanical calibration ruler (Dieter Rams signature)
+    const rulerX = INNER_X + 20;
+    const rulerW = 320;
+    const midY = y + h * 0.5;
+    for (let k = 0; k <= 32; k++) {
+      const tx = rulerX + (k / 32) * rulerW;
+      const isMaj = (k % 8 === 0);
+      ctx.strokeStyle = COL_CARBON;
+      ctx.lineWidth = isMaj ? 2.2 : 1.2;
+      ctx.beginPath();
+      ctx.moveTo(tx, y + h - (isMaj ? 20 : 11));
+      ctx.lineTo(tx, y + h - 4);
+      ctx.stroke();
+    }
+
+    // Synchronized traveling mechanical phase pip along ruler (1 full sweep/loop)
+    const sweepFrac = (phase / TAU);
+    const pipX = rulerX + sweepFrac * rulerW;
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(Math.round(pipX - 4), y + 8, 8, 12);
+
+    // Right segmented Bid / Ask aggregate pressure bar
+    const pBarX = COL_DEPTH_X + 24;
+    const pBarW = INNER_W - (COL_DEPTH_X - INNER_X) - 180;
+    const pBarH = 18;
+    const pBarY = midY - pBarH * 0.5;
+
+    const imbP = easeInOutMech(clamp01((localT - 0.12) / 0.65));
+    const curImb = fromState.imbalance + (toState.imbalance - fromState.imbalance) * imbP;
+    const splitX = Math.round(pBarX + curImb * pBarW);
+
+    // Left (Bid) in Carbon Matte, Right (Ask) in Warm Bone with diagonal orange notch at split
+    ctx.fillStyle = COL_CARBON;
+    ctx.fillRect(pBarX, pBarY, splitX - pBarX, pBarH);
+    ctx.fillStyle = COL_BONE;
+    ctx.fillRect(splitX, pBarY, pBarX + pBarW - splitX, pBarH);
+
+    // Orange equilibrium marker slice
+    ctx.fillStyle = COL_ORANGE;
+    ctx.fillRect(splitX - 4, pBarY - 3, 8, pBarH + 6);
+
+    ctx.strokeStyle = COL_CARBON;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(pBarX, pBarY, pBarW, pBarH);
+
+    // Right abstract serial tag
+    ctx.font = `700 14px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CARBON;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('OB-MTRX // 01', INNER_X + INNER_W - 24, midY + 1);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // 1. Solid Chroma Key Background (#00FF00)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, BASE_W, BASE_H);
+
+    // 2. Resolve active deterministic transition state
+    const tr = getActiveTransition(t);
+    const fromState = STATES[tr.fromIdx];
+    const toState   = STATES[tr.toIdx];
+    const fromDom   = DOMINANT_ROW[tr.fromIdx];
+    const toDom     = DOMINANT_ROW[tr.toIdx];
+
+    // Header status indicator pulse right after wave begins
+    const headerPulse = (tr.localT >= 0 && tr.localT <= 0.7)
+      ? Math.sin((tr.localT / 0.7) * Math.PI)
+      : 0;
+
+    // 3. Draw Industrial Split-Flap Housing & Sections
+    drawOuterHousing();
+    drawHeaderBar(tr.localT >= 0.25 ? tr.toIdx : tr.fromIdx, headerPulse);
+    drawOrderRows(fromState, toState, fromDom, toDom, tr.localT, phase);
+    drawMidSpreadRail(fromState, toState, tr.localT, phase);
+    drawFooterRail(fromState, toState, tr.localT, phase);
+  }
+
+  // Expose deterministic hooks for HTML-to-video capture & 4K rendering
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setResolution = setResolution;
+
+  // Respect prefers-reduced-motion while keeping live 60fps default for capture
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

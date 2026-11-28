@@ -180,8 +180,14 @@ await page.evaluate(({ p, w, h, isCanvas, defDur, fps }) => {
   if (isCanvas) {
     const c = (window.asset && window.asset.canvas) || document.querySelector('canvas');
     if (c) {
-      c.width = w;
-      c.height = h;
+      if (typeof window.setRenderResolution === 'function') {
+        window.setRenderResolution(w, h);
+      } else if (typeof window.setResolution === 'function') {
+        window.setResolution(w, h);
+      } else {
+        c.width = w;
+        c.height = h;
+      }
       window.__engineCanvas = c;
     }
 
@@ -191,13 +197,15 @@ await page.evaluate(({ p, w, h, isCanvas, defDur, fps }) => {
       typeof window.renderAtTime === 'function' ? window.renderAtTime : null;
     const origAssetRender = (window.asset && typeof window.asset.render === 'function') ? window.asset.render : null;
 
-    const dur = window.DURATION_SEC || window.DURATION || defDur;
+    const dur = window.DURATION_SEC || window.DURATION || window.LOOP_DURATION || defDur;
 
     window.asset = {
       canvas: c,
       render: (t, f, totalF) => {
         if (renderFrameFn) {
           renderFrameFn(f, totalF);
+        } else if (typeof window.renderAtTime === 'function') {
+          window.renderAtTime(t);
         } else if (renderFn) {
           const progress = (t % dur) / dur;
           renderFn(progress);
@@ -262,7 +270,7 @@ await page.evaluate(({ p, w, h, isCanvas, defDur, fps }) => {
   window.__assetReady = true;
 }, { p: params, w: W, h: H, isCanvas: hasCanvas, defDur: detectedDuration, fps: FPS });
 
-const durationS = Number(pick('duration', await page.evaluate(() => window.asset?.params?.duration ?? window.asset?.meta?.duration ?? window.DURATION ?? 6)));
+const durationS = Number(pick('duration', await page.evaluate(() => window.asset?.params?.duration ?? window.asset?.meta?.duration ?? window.DURATION_SEC ?? window.DURATION ?? window.LOOP_DURATION ?? 6)));
 
 // ---------- validasi kepatuhan microstock ----------
 if (W % 2 !== 0 || H % 2 !== 0) {

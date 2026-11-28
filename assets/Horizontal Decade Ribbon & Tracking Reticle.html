@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4K Horizontal Decade Ribbon & Tracking Reticle — Chronology Series</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background-color: #000000;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Logical 2K design space (16:9). Automatically scales backing store up to 4K (3840x2160)
+  // when rendered/captured in a 4K viewport or 2x DPR context, preserving razor-sharp vector clarity.
+  const LW = 2560;
+  const LH = 1440;
+  const LOOP_DURATION = 12.0; // seconds — 4 modular segments of 3.0s each
+  const SEGMENTS = 4;
+  const SEG_DURATION = LOOP_DURATION / SEGMENTS; // 3.0s
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: Cartographic Reticle & Optical Lens
+  const COL_BG     = '#000000'; // Solid Screen / Add composite background
+  const COL_WHITE  = '#E8F0F2'; // Optical White — primary reticle, datum, hero serif
+  const COL_STEEL  = '#7FA6B8'; // Surveyor Steel Blue — secondary ticks & telemetry
+  const COL_AMBER  = '#E8B84B'; // Amber Reticle — active focus & lock-on accents
+  const COL_SLATE  = '#3E5663'; // Muted Slate — parallax sub-grid & hairline guides
+
+  // Typography stacks (lining editorial serif + crisp tabular monospace)
+  const FONT_SERIF = '"Times New Roman", "Cambria", "Didot", "Bodoni MT", serif';
+  const FONT_MONO  = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
+
+  // Modular century-cycle milestones (loops 00 -> 25 -> 50 -> 75 -> 00 seamlessly)
+  const MILESTONES = [
+    { label: '00', roman: 'I',   code: '000' },
+    { label: '25', roman: 'II',  code: '090' },
+    { label: '50', roman: 'III', code: '180' },
+    { label: '75', roman: 'IV',  code: '270' }
+  ];
+
+  // Safe layout constants (generous >= 140px outer margins on 2K logical grid)
+  const SAFE_X = 160;
+  const SAFE_Y = 124;
+  const CX = LW * 0.5;        // 1280
+  const RIBBON_Y = 1048;      // Lower-third focal datum line (~72.8% height)
+  const APERTURE_LEFT = 230;
+  const APERTURE_RIGHT = LW - 230;
+  const APERTURE_W = APERTURE_RIGHT - APERTURE_LEFT; // 2100px
+  const STEP_PX = 520;        // Distance between major milestones (25-unit intervals)
+  const SUB_TICKS = 10;       // 10 subdivisions per major interval (2.5 units each)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function syncResolution(forceW, forceH) {
+    let targetW = LW;
+    let targetH = LH;
+    if (forceW && forceH) {
+      targetW = forceW;
+      targetH = forceH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const effW = Math.round((rect.width || window.innerWidth || LW) * dpr);
+      // Native 2K for standard preview; native 4K when viewport/DPR reaches >2K
+      if (effW > LW) {
+        targetW = 3840;
+        targetH = 2160;
+      }
+    }
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    renderScale = canvas.width / LW;
+  }
+
+  syncResolution();
+  window.addEventListener('resize', () => syncResolution());
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Easing & Math Utilities (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3 - 2 * t);
+  }
+
+  // Exact cubic-bezier solver (Newton-Raphson) for crisp editorial curves
+  function cubicBezier(p1x, p1y, p2x, p2y, x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const cx = 3 * p1x;
+    const bx = 3 * (p2x - p1x) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * p1y;
+    const by = 3 * (p2y - p1y) - cy;
+    const ay = 1 - cy - by;
+
+    let t = x;
+    for (let i = 0; i < 6; i++) {
+      const xt = ((ax * t + bx) * t + cx) * t - x;
+      const dx = (3 * ax * t + 2 * bx) * t + cx;
+      if (Math.abs(dx) < 1e-6) break;
+      t -= xt / dx;
+      t = clamp01(t);
+    }
+    return ((ay * t + by) * t + cy) * t;
+  }
+
+  // Strong asymmetric editorial curve: brisk acceleration, long precise optical settle
+  function easeEditorialMove(u) {
+    return cubicBezier(0.62, 0.0, 0.16, 1.0, u);
+  }
+
+  // Strong ease-out curve from animate skill: cubic-bezier(0.23, 1, 0.32, 1)
+  function easeOutStrong(u) {
+    return cubicBezier(0.23, 1.0, 0.32, 1.0, u);
+  }
+
+  // Smooth horizontal edge visibility falloff inside the optical aperture
+  function edgeAlpha(x, fadeWidth = 240) {
+    const leftF = smoothstep(APERTURE_LEFT, APERTURE_LEFT + fadeWidth, x);
+    const rightF = smoothstep(APERTURE_RIGHT, APERTURE_RIGHT - fadeWidth, x);
+    return leftF * rightF;
+  }
+
+  // Draw strictly fixed-width tabular string so digits never shift horizontally
+  function drawTabularMono(text, x, y, size, color, alpha, align = 'center', charAdvance = 0.64) {
+    ctx.save();
+    ctx.globalAlpha = clamp01(alpha);
+    ctx.fillStyle = color;
+    ctx.font = `500 ${size}px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const adv = size * charAdvance;
+    const totalW = text.length * adv;
+    let startX = x;
+    if (align === 'center') startX = x - totalW * 0.5 + adv * 0.5;
+    else if (align === 'left') startX = x + adv * 0.5;
+    else if (align === 'right') startX = x - totalW + adv * 0.5;
+
+    for (let i = 0; i < text.length; i++) {
+      ctx.fillText(text[i], startX + i * adv, y);
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Timeline State Calculator (100% Seamless over 12.0s)
+  // ---------------------------------------------------------------------------
+  function getMotionState(t) {
+    const rawSeg = t / SEG_DURATION;            // 0 .. 4
+    const segIdx = Math.floor(rawSeg) % SEGMENTS;
+    const localU = rawSeg - Math.floor(rawSeg); // 0 .. 1 within current 3.0s step
+
+    // Movement happens during [0.06 .. 0.72] of each segment (1.98s),
+    // leaving [0.72 .. 1.00] + [0.00 .. 0.06] (~1.02s) for calm optical lock-on dwell.
+    const moveStart = 0.06;
+    const moveEnd = 0.72;
+    const moveProgress = clamp01((localU - moveStart) / (moveEnd - moveStart));
+    const easedMove = easeEditorialMove(moveProgress);
+
+    // Continuous milestone coordinate in [0, 4)
+    const continuousStep = (segIdx + easedMove) % SEGMENTS;
+
+    // Approximate instantaneous speed [0..1] for subtle optical reticle breathing
+    const eps = 0.004;
+    const pA = easeEditorialMove(clamp01((localU - eps - moveStart) / (moveEnd - moveStart)));
+    const pB = easeEditorialMove(clamp01((localU + eps - moveStart) / (moveEnd - moveStart)));
+    const velocity = clamp01(((pB - pA) / (2 * eps)) * 0.42);
+
+    // Lock-on moment occurs right as easedMove settles at moveEnd (u = 0.72)
+    // Ripple runs from localU = 0.68 to 1.00 (and seamlessly fades to 0 before next segment)
+    const lockRippleU = clamp01((localU - 0.68) / 0.30);
+    const isRippling = localU >= 0.68 && localU <= 0.98;
+
+    // Proximity to nearest integer milestone [0 = mid-flight, 1 = dead-center locked]
+    const distToNearest = Math.min(easedMove, 1 - easedMove);
+    const lockFactor = 1 - smoothstep(0.0, 0.14, distToNearest);
+
+    // Nearest milestone index (0..3)
+    const nearestIdx = Math.round(segIdx + easedMove) % SEGMENTS;
+
+    // Subtle anticipation release right before movement starts (localU in [0.00 .. 0.12])
+    const releasePulse = Math.sin(clamp01((localU - 0.01) / 0.12) * Math.PI);
+
+    return {
+      segIdx,
+      localU,
+      moveProgress,
+      easedMove,
+      continuousStep,
+      velocity,
+      lockFactor,
+      lockRippleU,
+      isRippling,
+      nearestIdx,
+      releasePulse
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 1: Subtle Medium-Format Viewfinder Frame (Safe Margin)
+  // ---------------------------------------------------------------------------
+  function drawViewfinderFrame(state, phase) {
+    const left = SAFE_X;
+    const right = LW - SAFE_X;
+    const top = SAFE_Y;
+    const bottom = LH - SAFE_Y;
+    const bracketLen = 46;
+
+    // Subtle corner lock pulse on milestone settle
+    const cornerBoost = state.isRippling ? Math.sin(state.lockRippleU * Math.PI) * 0.22 : 0;
+
+    ctx.save();
+    ctx.lineCap = 'square';
+
+    // Four optical corner L-brackets
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 2.25;
+    ctx.globalAlpha = 0.56 + cornerBoost;
+
+    const corners = [
+      [left, top, 1, 1],
+      [right, top, -1, 1],
+      [left, bottom, 1, -1],
+      [right, bottom, -1, -1]
+    ];
+    for (const [cx, cy, dx, dy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + dy * bracketLen);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx + dx * bracketLen, cy);
+      ctx.stroke();
+
+      // Tiny inner registration dot
+      ctx.fillStyle = COL_AMBER;
+      ctx.globalAlpha = 0.62 + cornerBoost * 1.4;
+      ctx.fillRect(cx + dx * 13 - 2, cy + dy * 13 - 2, 4, 4);
+      ctx.globalAlpha = 0.56 + cornerBoost;
+    }
+
+    // Delicate top & side optical center ticks (keeps center 100% clear for footage)
+    ctx.strokeStyle = COL_STEEL;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.58;
+
+    // Top center vernier tick
+    ctx.beginPath();
+    ctx.moveTo(CX, top);
+    ctx.lineTo(CX, top + 20);
+    ctx.moveTo(CX - 32, top);
+    ctx.lineTo(CX - 32, top + 10);
+    ctx.moveTo(CX + 32, top);
+    ctx.lineTo(CX + 32, top + 10);
+    ctx.stroke();
+
+    // Left & right mid-frame optical crosshairs
+    const midY = LH * 0.5;
+    ctx.beginPath();
+    ctx.moveTo(left, midY);
+    ctx.lineTo(left + 20, midY);
+    ctx.moveTo(right, midY);
+    ctx.lineTo(right - 20, midY);
+    ctx.stroke();
+
+    // Subtle top-left & top-right technical calibration hairlines
+    ctx.strokeStyle = COL_STEEL;
+    ctx.globalAlpha = 0.42;
+    ctx.beginPath();
+    ctx.moveTo(left + 64, top + 1);
+    ctx.lineTo(left + 230, top + 1);
+    ctx.moveTo(right - 64, top + 1);
+    ctx.lineTo(right - 230, top + 1);
+    ctx.stroke();
+
+    // Top-right synchronized optical phase angle readout (pure telemetry, zero UI chrome)
+    const degVal = ((state.continuousStep / SEGMENTS) * 360) % 360;
+    const degStr = degVal.toFixed(1).padStart(5, '0') + '°';
+    drawTabularMono(degStr, right - 68, top + 28, 20, COL_STEEL, 0.72, 'right');
+
+    // Top-left synchronized century-cycle progress fraction (00.00 -> 99.99 -> 00.00)
+    const cycVal = ((state.continuousStep / SEGMENTS) * 100) % 100;
+    const cycStr = cycVal.toFixed(2).padStart(5, '0');
+    drawTabularMono(cycStr, left + 70, top + 28, 20, COL_STEEL, 0.72, 'left');
+
+    // Subtle slow-breathing micro dot beside top-left readout
+    const breath = 0.55 + 0.35 * Math.sin(phase * 2);
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = breath;
+    ctx.beginPath();
+    ctx.arc(left + 50, top + 28, 3.2, 0, TAU);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 2: Parallax Cartographic Sub-Grid Behind the Ribbon
+  // ---------------------------------------------------------------------------
+  function drawParallaxSubGrid(state) {
+    const topGuideY = RIBBON_Y - 122;
+    const botGuideY = RIBBON_Y + 114;
+
+    ctx.save();
+
+    // Horizontal dashed datum rails with soft edge fade (drawn as segmented gradient stroke)
+    const railGrad = ctx.createLinearGradient(APERTURE_LEFT, 0, APERTURE_RIGHT, 0);
+    railGrad.addColorStop(0.00, 'rgba(62, 86, 99, 0)');
+    railGrad.addColorStop(0.12, 'rgba(62, 86, 99, 0.55)');
+    railGrad.addColorStop(0.50, 'rgba(62, 86, 99, 0.72)');
+    railGrad.addColorStop(0.88, 'rgba(62, 86, 99, 0.55)');
+    railGrad.addColorStop(1.00, 'rgba(62, 86, 99, 0)');
+
+    ctx.strokeStyle = railGrad;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([6, 10]);
+    ctx.beginPath();
+    ctx.moveTo(APERTURE_LEFT, topGuideY);
+    ctx.lineTo(APERTURE_RIGHT, topGuideY);
+    ctx.moveTo(APERTURE_LEFT, botGuideY);
+    ctx.lineTo(APERTURE_RIGHT, botGuideY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Parallax vertical meridian markers moving at 0.5x of main ribbon (exact integer ratio for seamless loop!)
+    // Since main ribbon advances 4 * STEP_PX over 12s, 0.5x advances 2 * STEP_PX = exact integer multiple of parallaxSpacing!
+    const parallaxSpacing = STEP_PX * 0.5; // 260px
+    const parallaxOffset = ((state.continuousStep * STEP_PX * 0.5) % parallaxSpacing + parallaxSpacing) % parallaxSpacing;
+
+    const firstIdx = Math.floor((APERTURE_LEFT - CX) / parallaxSpacing) - 1;
+    const lastIdx  = Math.ceil((APERTURE_RIGHT - CX) / parallaxSpacing) + 1;
+
+    for (let i = firstIdx; i <= lastIdx; i++) {
+      const x = CX + i * parallaxSpacing - parallaxOffset;
+      const a = edgeAlpha(x, 260);
+      if (a <= 0.01) continue;
+
+      // Vertical hair-dashed meridian line
+      ctx.strokeStyle = COL_SLATE;
+      ctx.lineWidth = 1;
+      ctx.globalAlpha = a * 0.36;
+      ctx.setLineDash([3, 7]);
+      ctx.beginPath();
+      ctx.moveTo(x, topGuideY + 10);
+      ctx.lineTo(x, botGuideY - 10);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Tiny cartographic '+' registration crosses on top and bottom rails
+      ctx.strokeStyle = COL_STEEL;
+      ctx.globalAlpha = a * 0.45;
+      const cs = 5.5;
+      for (const ry of [topGuideY, botGuideY]) {
+        ctx.beginPath();
+        ctx.moveTo(x - cs, ry);
+        ctx.lineTo(x + cs, ry);
+        ctx.moveTo(x, ry - cs);
+        ctx.lineTo(x, ry + cs);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 3: Main Horizontal Decade Ribbon, Ticks & Hollow Nodes
+  // ---------------------------------------------------------------------------
+  function drawChronologyRibbon(state) {
+    ctx.save();
+
+    // Primary optical datum baseline (fades smoothly at aperture edges)
+    const baseGrad = ctx.createLinearGradient(APERTURE_LEFT, 0, APERTURE_RIGHT, 0);
+    baseGrad.addColorStop(0.00, 'rgba(232, 240, 242, 0)');
+    baseGrad.addColorStop(0.11, 'rgba(232, 240, 242, 0.55)');
+    baseGrad.addColorStop(0.45, 'rgba(232, 240, 242, 0.75)');
+    baseGrad.addColorStop(0.50, 'rgba(232, 240, 242, 0.90)');
+    baseGrad.addColorStop(0.55, 'rgba(232, 240, 242, 0.75)');
+    baseGrad.addColorStop(0.89, 'rgba(232, 240, 242, 0.55)');
+    baseGrad.addColorStop(1.00, 'rgba(232, 240, 242, 0)');
+
+    ctx.strokeStyle = baseGrad;
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    ctx.moveTo(APERTURE_LEFT, RIBBON_Y);
+    ctx.lineTo(APERTURE_RIGHT, RIBBON_Y);
+    ctx.stroke();
+
+    // Secondary lower calibration hairline
+    const subGrad = ctx.createLinearGradient(APERTURE_LEFT, 0, APERTURE_RIGHT, 0);
+    subGrad.addColorStop(0.00, 'rgba(127, 166, 184, 0)');
+    subGrad.addColorStop(0.14, 'rgba(127, 166, 184, 0.28)');
+    subGrad.addColorStop(0.50, 'rgba(127, 166, 184, 0.42)');
+    subGrad.addColorStop(0.86, 'rgba(127, 166, 184, 0.28)');
+    subGrad.addColorStop(1.00, 'rgba(127, 166, 184, 0)');
+
+    ctx.strokeStyle = subGrad;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(APERTURE_LEFT, RIBBON_Y + 38);
+    ctx.lineTo(APERTURE_RIGHT, RIBBON_Y + 38);
+    ctx.stroke();
+
+    // Compute visible milestone index range relative to current continuousStep
+    const stepBase = state.continuousStep;
+    const minK = Math.floor(stepBase - (APERTURE_W * 0.55) / STEP_PX) - 1;
+    const maxK = Math.ceil(stepBase + (APERTURE_W * 0.55) / STEP_PX) + 1;
+
+    // 3A. Draw minor & mid ticks first
+    for (let k = minK; k <= maxK; k++) {
+      for (let s = 1; s < SUB_TICKS; s++) {
+        const uPos = k + s / SUB_TICKS;
+        const x = CX + (uPos - stepBase) * STEP_PX;
+        const a = edgeAlpha(x, 220);
+        if (a <= 0.01) continue;
+
+        const isMid = s === SUB_TICKS / 2;
+        const distCenter = Math.abs(x - CX);
+        const focusLift = 1 - smoothstep(0, 140, distCenter);
+
+        const tickUp = isMid ? 22 + focusLift * 5 : 10 + focusLift * 3;
+        const tickDn = isMid ? 18 + focusLift * 4 : 8 + focusLift * 2;
+
+        ctx.strokeStyle = isMid ? COL_STEEL : COL_SLATE;
+        ctx.lineWidth = isMid ? 1.5 : 1.15;
+        ctx.globalAlpha = a * (isMid ? 0.78 + focusLift * 0.2 : 0.65 + focusLift * 0.2);
+
+        ctx.beginPath();
+        ctx.moveTo(x, RIBBON_Y - tickUp);
+        ctx.lineTo(x, RIBBON_Y + tickDn);
+        ctx.stroke();
+
+        // Small sub-number at half-interval (12.5 -> .5 marker tick dot)
+        if (isMid) {
+          ctx.fillStyle = COL_STEEL;
+          ctx.globalAlpha = a * 0.55;
+          ctx.beginPath();
+          ctx.arc(x, RIBBON_Y + 38, 2.2, 0, TAU);
+          ctx.fill();
+        }
+      }
+    }
+
+    // 3B. Draw major milestone ticks, hollow nodes, and labels
+    for (let k = minK; k <= maxK; k++) {
+      const x = CX + (k - stepBase) * STEP_PX;
+      const a = edgeAlpha(x, 220);
+      if (a <= 0.01) continue;
+
+      const modIdx = ((k % SEGMENTS) + SEGMENTS) % SEGMENTS;
+      const item = MILESTONES[modIdx];
+
+      const distCenter = Math.abs(x - CX);
+      const active = 1 - smoothstep(0, 95, distCenter); // 1 when centered inside reticle
+
+      // Major vertical hairline stem (splits cleanly around the hollow node)
+      const nodeR = 8.5 + active * 2.5;
+      ctx.strokeStyle = active > 0.45 ? COL_AMBER : COL_WHITE;
+      ctx.lineWidth = 1.75 + active * 0.6;
+      ctx.globalAlpha = a * (0.72 + active * 0.28);
+
+      ctx.beginPath();
+      ctx.moveTo(x, RIBBON_Y - 40 - active * 6);
+      ctx.lineTo(x, RIBBON_Y - nodeR - 4);
+      ctx.moveTo(x, RIBBON_Y + nodeR + 4);
+      ctx.lineTo(x, RIBBON_Y + 38);
+      ctx.stroke();
+
+      // Clear small black aperture disc behind hollow node so baseline never cuts through it
+      ctx.fillStyle = COL_BG;
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.arc(x, RIBBON_Y, nodeR + 2.5, 0, TAU);
+      ctx.fill();
+
+      // Outer hollow node ring
+      ctx.strokeStyle = active > 0.35 ? COL_AMBER : COL_WHITE;
+      ctx.lineWidth = 2.0 + active * 0.75;
+      ctx.globalAlpha = a * (0.82 + active * 0.18);
+      ctx.beginPath();
+      ctx.arc(x, RIBBON_Y, nodeR, 0, TAU);
+      ctx.stroke();
+
+      // Inner hollow core dot (pulses softly when locked)
+      const pulseR = 2.6 + active * (1.2 + (state.isRippling ? Math.sin(state.lockRippleU * Math.PI) * 1.4 : 0));
+      ctx.fillStyle = active > 0.35 ? COL_AMBER : COL_STEEL;
+      ctx.globalAlpha = a * (0.65 + active * 0.35);
+      ctx.beginPath();
+      ctx.arc(x, RIBBON_Y, pulseR, 0, TAU);
+      ctx.fill();
+
+      // Milestone numeral below the ribbon (lining editorial serif)
+      ctx.save();
+      ctx.globalAlpha = a * (0.68 + active * 0.32);
+      ctx.fillStyle = active > 0.45 ? COL_WHITE : COL_STEEL;
+      ctx.font = `${active > 0.5 ? '600' : '400'} 34px ${FONT_SERIF}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(item.label, x, RIBBON_Y + 74);
+      ctx.restore();
+
+      // Small Roman quadrant index above major tick
+      drawTabularMono(
+        item.roman,
+        x,
+        RIBBON_Y - 64,
+        18,
+        active > 0.45 ? COL_AMBER : COL_STEEL,
+        a * (0.62 + active * 0.38),
+        'center'
+      );
+
+      // Subtle degree code on lower rail
+      drawTabularMono(
+        item.code + '°',
+        x,
+        RIBBON_Y + 106,
+        15,
+        COL_STEEL,
+        a * (0.48 + active * 0.35),
+        'center'
+      );
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 4: Central Optical Tracking Reticle & Hero Serif Readout
+  // ---------------------------------------------------------------------------
+  function drawOpticalReticle(state) {
+    ctx.save();
+
+    // Dynamic aperture scale: widens subtly in motion, tightens sharply on lock-on
+    const breathScale = 1.0 + state.velocity * 0.14 + state.releasePulse * 0.045;
+    const innerR = 32 * breathScale;
+    const outerR = 52 * (1.0 + state.velocity * 0.09);
+
+    // Subtle rotation of segmented optical arcs synchronized with flight
+    const arcSpin = (state.continuousStep / SEGMENTS) * TAU * 0.5; // 180deg over 12s -> symmetric arcs loop seamlessly!
+
+    // 4A. Expanding Optical Lock-On Ripple when milestone settles
+    if (state.isRippling) {
+      const ru = easeOutStrong(state.lockRippleU);
+      const rippleR = 14 + ru * 76;
+      const rippleAlpha = (1 - ru) * 0.72;
+      ctx.strokeStyle = COL_AMBER;
+      ctx.lineWidth = 1.6 * (1 - ru * 0.5);
+      ctx.globalAlpha = rippleAlpha;
+      ctx.beginPath();
+      ctx.arc(CX, RIBBON_Y, rippleR, 0, TAU);
+      ctx.stroke();
+    }
+
+    // 4B. Outer dashed calibration ring (Steel Blue)
+    ctx.save();
+    ctx.translate(CX, RIBBON_Y);
+    ctx.rotate(-arcSpin);
+    ctx.strokeStyle = COL_STEEL;
+    ctx.lineWidth = 1.25;
+    ctx.globalAlpha = 0.48 + state.lockFactor * 0.25;
+    ctx.setLineDash([4, 8]);
+    ctx.beginPath();
+    ctx.arc(0, 0, outerR, 0, TAU);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // 4C. Segmented Amber Reticle Arcs (4 symmetric 46-degree quadrants -> 180deg rotation is 100% seamless)
+    ctx.save();
+    ctx.translate(CX, RIBBON_Y);
+    ctx.rotate(arcSpin);
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 3.0;
+    ctx.globalAlpha = 0.84 + state.lockFactor * 0.16;
+
+    const span = (46 * Math.PI) / 180;
+    for (let q = 0; q < 4; q++) {
+      const baseAngle = q * (Math.PI * 0.5) + Math.PI * 0.25;
+      ctx.beginPath();
+      ctx.arc(0, 0, innerR, baseAngle - span * 0.5, baseAngle + span * 0.5);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 4D. Precision Vertical Crosshair Needle (Amber) — splits cleanly around inner aperture
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 2.2;
+    ctx.globalAlpha = 0.92;
+    ctx.beginPath();
+    // Upper stem up toward hero readout
+    ctx.moveTo(CX, RIBBON_Y - innerR - 8);
+    ctx.lineTo(CX, RIBBON_Y - 122);
+    // Lower stem down to bottom rail
+    ctx.moveTo(CX, RIBBON_Y + innerR + 8);
+    ctx.lineTo(CX, RIBBON_Y + 136);
+    ctx.stroke();
+
+    // Horizontal micro-crosshair ticks left & right of inner ring
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.75;
+    ctx.globalAlpha = 0.82;
+    ctx.beginPath();
+    ctx.moveTo(CX - outerR - 20, RIBBON_Y);
+    ctx.lineTo(CX - innerR - 6, RIBBON_Y);
+    ctx.moveTo(CX + innerR + 6, RIBBON_Y);
+    ctx.lineTo(CX + outerR + 20, RIBBON_Y);
+    ctx.stroke();
+
+    // Top & bottom triangular vernier pointers (Amber)
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = 0.96;
+    const triYTop = RIBBON_Y - 126;
+    ctx.beginPath();
+    ctx.moveTo(CX, triYTop + 10);
+    ctx.lineTo(CX - 7, triYTop);
+    ctx.lineTo(CX + 7, triYTop);
+    ctx.closePath();
+    ctx.fill();
+
+    const triYBot = RIBBON_Y + 140;
+    ctx.beginPath();
+    ctx.moveTo(CX, triYBot - 10);
+    ctx.lineTo(CX - 7, triYBot);
+    ctx.lineTo(CX + 7, triYBot);
+    ctx.closePath();
+    ctx.fill();
+
+    // 4E. Hero Editorial Readout Panel Above the Reticle (Clean Floating Optical Aperture)
+    const heroY = RIBBON_Y - 188;
+
+    // Framing brackets around the hero numeral (no clunky solid box — crisp optical brackets)
+    const boxHalfW = 166;
+    const boxHalfH = 50;
+    const bLen = 18;
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 2.0;
+    ctx.globalAlpha = 0.62 + state.lockFactor * 0.30;
+
+    // Left bracket
+    ctx.beginPath();
+    ctx.moveTo(CX - boxHalfW + bLen, heroY - boxHalfH);
+    ctx.lineTo(CX - boxHalfW, heroY - boxHalfH);
+    ctx.lineTo(CX - boxHalfW, heroY + boxHalfH);
+    ctx.lineTo(CX - boxHalfW + bLen, heroY + boxHalfH);
+    // Right bracket
+    ctx.moveTo(CX + boxHalfW - bLen, heroY - boxHalfH);
+    ctx.lineTo(CX + boxHalfW, heroY - boxHalfH);
+    ctx.lineTo(CX + boxHalfW, heroY + boxHalfH);
+    ctx.lineTo(CX + boxHalfW - bLen, heroY + boxHalfH);
+    ctx.stroke();
+
+    // Clipped vertical Number Ticker for Hero Editorial Serif Milestone (00 -> 25 -> 50 -> 75 -> 00)
+    const currIdx = state.segIdx;
+    const nextIdx = (state.segIdx + 1) % SEGMENTS;
+    const rollU = state.easedMove;
+    const slotH = 92;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(CX - 110, heroY - 46, 220, 92);
+    ctx.clip();
+
+    ctx.font = `400 86px ${FONT_SERIF}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // Outgoing milestone slides gently upward & fades out
+    const outAlpha = 1 - smoothstep(0.15, 0.75, rollU);
+    if (outAlpha > 0.01) {
+      ctx.fillStyle = COL_WHITE;
+      ctx.globalAlpha = outAlpha;
+      ctx.fillText(MILESTONES[currIdx].label, CX, heroY + 2 - rollU * slotH);
+    }
+
+    // Incoming milestone rises smoothly into lock position
+    const inAlpha = smoothstep(0.25, 0.85, rollU);
+    if (inAlpha > 0.01) {
+      ctx.fillStyle = COL_WHITE;
+      ctx.globalAlpha = inAlpha;
+      ctx.fillText(MILESTONES[nextIdx].label, CX, heroY + 2 + (1 - rollU) * slotH);
+    }
+    ctx.restore();
+
+    // Flanking Telemetry Readouts (Tabular Monospace — Left: Continuous Scale, Right: Quadrant)
+    const scaleVal = ((state.continuousStep / SEGMENTS) * 100) % 100;
+    const scaleStr = scaleVal.toFixed(1).padStart(4, '0');
+    drawTabularMono(scaleStr, CX - boxHalfW - 26, heroY - 12, 21, COL_STEEL, 0.90, 'right');
+
+    const degVal = ((state.continuousStep / SEGMENTS) * 360) % 360;
+    const degStr = degVal.toFixed(1).padStart(5, '0') + '°';
+    drawTabularMono(degStr, CX - boxHalfW - 26, heroY + 15, 16, COL_STEEL, 0.68, 'right');
+
+    // Right side: Active Quadrant Roman numeral & calibrated lock degree
+    const activeItem = MILESTONES[state.nearestIdx];
+    drawTabularMono(activeItem.roman.padEnd(3, ' '), CX + boxHalfW + 28, heroY - 12, 21, COL_AMBER, 0.84 + state.lockFactor * 0.16, 'left');
+    drawTabularMono(activeItem.code + '°', CX + boxHalfW + 28, heroY + 15, 16, COL_STEEL, 0.76, 'left');
+
+    // Precision Lock-On Diamond indicator above the hero serif
+    const dSize = 5.5 + state.lockFactor * 2.0;
+    ctx.save();
+    ctx.translate(CX, heroY - boxHalfH - 16);
+    ctx.rotate(Math.PI * 0.25);
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = 0.42 + state.lockFactor * 0.58;
+    ctx.fillRect(-dSize * 0.5, -dSize * 0.5, dSize, dSize);
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+    const state = getMotionState(t);
+
+    // Reset transform to device backing pixels & fill pure #000000
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Apply uniform scale from 2K logical space (2560x1440) to active backing resolution (2K or 4K)
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // 1. Subtle medium-format optical viewfinder frame
+    drawViewfinderFrame(state, phase);
+
+    // 2. Parallax cartographic sub-grid behind the lower-third ribbon
+    drawParallaxSubGrid(state);
+
+    // 3. Main horizontal chronology scale, ticks & hollow nodes
+    drawChronologyRibbon(state);
+
+    // 4. Central optical tracking reticle, lock-on ripple & hero serif ticker
+    drawOpticalReticle(state);
+  }
+
+  // Deterministic hooks for external HTML-to-video frame-stepping renderers
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setRenderResolution = (w, h) => {
+    syncResolution(w, h);
+    render(0);
+  };
+
+  // Respect prefers-reduced-motion while keeping smooth 60fps default for live preview/capture
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

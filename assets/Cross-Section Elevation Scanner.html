@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Cross-Section Elevation Scanner — Cartography Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 8.0; // seconds (seamless yoyo cosine loop)
+  const TAU = Math.PI * 2;
+
+  // Locked Palette (2.5D Isometric Dithered Survey Print)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_INK    = '#111111'; // Hitam Tinta
+  const COL_PAPER  = '#F5F2EB'; // Putih Kertas Gading
+  const COL_ACCENT = '#FF3B1D'; // Merah Sinyal (Vermilion)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  // Left-Center Isometric Terrain Block Geometry (asymmetric 2-panel 4K composition)
+  const CX = 1270;
+  const CY = 1240;
+  const SCALE_X = 485;
+  const SCALE_Y = 242.5;
+  const SCALE_Z = 430;
+  const PLINTH_DEPTH = 76;
+
+  function isoProject(u, v, z) {
+    return {
+      x: CX + (u - v) * SCALE_X,
+      y: CY + (u + v) * SCALE_Y - z * SCALE_Z
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1-Bit Ordered Bayer Dithering Patterns (4x4 matrix, 4px crisp dots for 4K)
+  // ---------------------------------------------------------------------------
+  const BAYER_4X4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  const DITHER_THRESHOLDS = [2, 3, 5, 7, 9, 11, 13, 14, 15];
+  const ditherPatterns = DITHER_THRESHOLDS.map((thresh) => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_INK;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < thresh) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  });
+
+  const accentDitherPattern = (() => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_ACCENT;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < 6) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  })();
+
+  // Diagonal 1-bit hatch pattern for cross-section profile fill
+  const crossSectionDither = ditherPatterns[3];
+  const plinthLeftPattern  = ditherPatterns[2];
+  const plinthRightPattern = ditherPatterns[5];
+
+  // ---------------------------------------------------------------------------
+  // Sculptural Multi-Peak Heightfield (Dramatic Cross-Section Variation across u)
+  // ---------------------------------------------------------------------------
+  const GRID_N = 64;
+  const field = new Float32Array((GRID_N + 1) * (GRID_N + 1));
+
+  const NUM_LEVELS = 11;
+  const MIN_LVL = 0.08;
+  const MAX_LVL = 1.06;
+  const STEP_H = (MAX_LVL - MIN_LVL) / (NUM_LEVELS - 1);
+
+  const MASSIFS = [
+    // Tall north-west summit (creates dramatic single peak at u ≈ -0.45)
+    { u: -0.46, v: -0.22, amp: 0.96, sx: 0.24, sy: 0.22, rot: 0.35, mod: 0.035, pOff: 0.0 },
+    // Twin eastern ridge peaks (creates dramatic double-peak cross-section at u ≈ +0.32)
+    { u:  0.30, v: -0.34, amp: 0.82, sx: 0.22, sy: 0.19, rot: -0.25, mod: 0.030, pOff: 2.1 },
+    { u:  0.36, v:  0.32, amp: 0.74, sx: 0.21, sy: 0.20, rot: 0.40, mod: 0.030, pOff: 4.2 },
+    // Central saddle & southern spur
+    { u: -0.06, v:  0.04, amp: 0.44, sx: 0.26, sy: 0.24, rot: 0.10, mod: 0.020, pOff: 1.2 },
+    { u: -0.38, v:  0.38, amp: 0.50, sx: 0.20, sy: 0.18, rot: -0.45, mod: 0.025, pOff: 3.4 }
+  ];
+
+  function smoothEdgeWindow(u, v) {
+    const ax = Math.max(0, 1 - Math.pow(Math.abs(u) / 0.92, 6));
+    const ay = Math.max(0, 1 - Math.pow(Math.abs(v) / 0.92, 6));
+    return ax * ay;
+  }
+
+  function evalHeight(u, v, phase) {
+    const win = smoothEdgeWindow(u, v);
+    if (win <= 0.0001) return 0;
+    let h = 0;
+    for (let i = 0; i < MASSIFS.length; i++) {
+      const m = MASSIFS[i];
+      const du = u - m.u;
+      const dv = v - m.v;
+      const c = Math.cos(m.rot);
+      const s = Math.sin(m.rot);
+      const ru = du * c - dv * s;
+      const rv = du * s + dv * c;
+      const amp = m.amp + m.mod * Math.sin(phase + m.pOff);
+      h += amp * Math.exp(-((ru * ru) / (2 * m.sx * m.sx) + (rv * rv) / (2 * m.sy * m.sy)));
+    }
+    return Math.max(0, h * win);
+  }
+
+  function evalGradient(u, v, phase) {
+    const eps = 0.015;
+    return {
+      dhdu: (evalHeight(u + eps, v, phase) - evalHeight(u - eps, v, phase)) / (2 * eps),
+      dhdv: (evalHeight(u, v + eps, phase) - evalHeight(u, v - eps, phase)) / (2 * eps)
+    };
+  }
+
+  function populateField(phase) {
+    const stride = GRID_N + 1;
+    for (let j = 0; j <= GRID_N; j++) {
+      const v = -1 + (2 * j) / GRID_N;
+      const row = j * stride;
+      for (let i = 0; i <= GRID_N; i++) {
+        const u = -1 + (2 * i) / GRID_N;
+        field[row + i] = evalHeight(u, v, phase);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Marching Squares Contour Extractor
+  // ---------------------------------------------------------------------------
+  const MS_TABLE = {
+    0: [], 1: [[3, 0]], 2: [[0, 1]], 3: [[3, 1]],
+    4: [[1, 2]], 5: [[3, 2], [1, 0]], 6: [[0, 2]], 7: [[3, 2]],
+    8: [[2, 3]], 9: [[2, 0]], 10: [[0, 3], [2, 1]], 11: [[2, 1]],
+    12: [[1, 3]], 13: [[1, 0]], 14: [[0, 3]], 15: []
+  };
+
+  function extractContourLoops(level) {
+    const segments = [];
+    const step = 2 / GRID_N;
+    const stride = GRID_N + 1;
+
+    for (let j = 0; j < GRID_N; j++) {
+      const v0 = -1 + j * step;
+      const v1 = v0 + step;
+      const r0 = j * stride;
+      const r1 = (j + 1) * stride;
+
+      for (let i = 0; i < GRID_N; i++) {
+        const h0 = field[r0 + i];
+        const h1 = field[r0 + i + 1];
+        const h2 = field[r1 + i + 1];
+        const h3 = field[r1 + i];
+
+        let idx = 0;
+        if (h0 >= level) idx |= 1;
+        if (h1 >= level) idx |= 2;
+        if (h2 >= level) idx |= 4;
+        if (h3 >= level) idx |= 8;
+
+        if (idx === 0 || idx === 15) continue;
+
+        const u0 = -1 + i * step;
+        const u1 = u0 + step;
+
+        let pairs = MS_TABLE[idx];
+        if (idx === 5 || idx === 10) {
+          const avg = 0.25 * (h0 + h1 + h2 + h3);
+          if (idx === 5) {
+            pairs = (avg >= level) ? [[3, 2], [1, 0]] : [[3, 0], [1, 2]];
+          } else {
+            pairs = (avg >= level) ? [[0, 3], [2, 1]] : [[0, 1], [2, 3]];
+          }
+        }
+
+        const edgePoint = (e) => {
+          let t;
+          if (e === 0) {
+            t = (level - h0) / (h1 - h0 || 1e-9);
+            return { u: u0 + t * step, v: v0, key: `H_${i}_${j}` };
+          } else if (e === 1) {
+            t = (level - h1) / (h2 - h1 || 1e-9);
+            return { u: u1, v: v0 + t * step, key: `V_${i + 1}_${j}` };
+          } else if (e === 2) {
+            t = (level - h3) / (h2 - h3 || 1e-9);
+            return { u: u0 + t * step, v: v1, key: `H_${i}_${j + 1}` };
+          } else {
+            t = (level - h0) / (h3 - h0 || 1e-9);
+            return { u: u0, v: v0 + t * step, key: `V_${i}_${j}` };
+          }
+        };
+
+        for (let p = 0; p < pairs.length; p++) {
+          segments.push({ a: edgePoint(pairs[p][0]), b: edgePoint(pairs[p][1]) });
+        }
+      }
+    }
+
+    const nextMap = new Map();
+    for (let i = 0; i < segments.length; i++) {
+      if (!nextMap.has(segments[i].a.key)) nextMap.set(segments[i].a.key, segments[i]);
+    }
+
+    const visited = new Set();
+    const loops = [];
+    for (let i = 0; i < segments.length; i++) {
+      const startSeg = segments[i];
+      if (visited.has(startSeg.a.key)) continue;
+      const loop = [];
+      let curr = startSeg;
+      let safety = 0;
+      while (curr && !visited.has(curr.a.key) && safety < 4000) {
+        visited.add(curr.a.key);
+        loop.push({ u: curr.a.u, v: curr.a.v });
+        curr = nextMap.get(curr.b.key);
+        safety++;
+      }
+      if (loop.length >= 6) {
+        const smoothed = new Array(loop.length);
+        for (let k = 0; k < loop.length; k++) {
+          const prev = loop[(k - 1 + loop.length) % loop.length];
+          const cur  = loop[k];
+          const next = loop[(k + 1) % loop.length];
+          smoothed[k] = {
+            u: cur.u * 0.56 + (prev.u + next.u) * 0.22,
+            v: cur.v * 0.56 + (prev.v + next.v) * 0.22
+          };
+        }
+        loops.push(smoothed);
+      }
+    }
+    return loops;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw Left-Center Isometric Plinth & Dithered Terraces
+  // ---------------------------------------------------------------------------
+  function drawPlinthAndGrid(uScan) {
+    const pTop   = isoProject(-1, -1, 0);
+    const pRight = isoProject( 1, -1, 0);
+    const pBot   = isoProject( 1,  1, 0);
+    const pLeft  = isoProject(-1,  1, 0);
+
+    // Left-front plinth wall
+    ctx.beginPath();
+    ctx.moveTo(pLeft.x, pLeft.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pBot.x, pBot.y + PLINTH_DEPTH);
+    ctx.lineTo(pLeft.x, pLeft.y + PLINTH_DEPTH);
+    ctx.closePath();
+    ctx.fillStyle = plinthLeftPattern;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Right-front plinth wall
+    ctx.beginPath();
+    ctx.moveTo(pBot.x, pBot.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pRight.x, pRight.y + PLINTH_DEPTH);
+    ctx.lineTo(pBot.x, pBot.y + PLINTH_DEPTH);
+    ctx.closePath();
+    ctx.fillStyle = plinthRightPattern;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Groove
+    const gy = PLINTH_DEPTH * 0.52;
+    ctx.beginPath();
+    ctx.moveTo(pLeft.x, pLeft.y + gy);
+    ctx.lineTo(pBot.x, pBot.y + gy);
+    ctx.lineTo(pRight.x, pRight.y + gy);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Top paper slab
+    ctx.beginPath();
+    ctx.moveTo(pTop.x, pTop.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pLeft.x, pLeft.y);
+    ctx.closePath();
+    ctx.fillStyle = COL_PAPER;
+    ctx.fill();
+
+    // Grid 8x8
+    const DIVS = 8;
+    ctx.save();
+    ctx.clip();
+    ctx.strokeStyle = COL_INK;
+    for (let k = 1; k < DIVS; k++) {
+      const t = -1 + (2 * k) / DIVS;
+      const isMajor = (k % 2 === 0);
+      const a1 = isoProject(t, -1, 0);
+      const b1 = isoProject(t,  1, 0);
+      ctx.beginPath();
+      ctx.moveTo(a1.x, a1.y);
+      ctx.lineTo(b1.x, b1.y);
+      ctx.lineWidth = isMajor ? 2.0 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.40 : 0.16;
+      ctx.stroke();
+
+      const a2 = isoProject(-1, t, 0);
+      const b2 = isoProject( 1, t, 0);
+      ctx.beginPath();
+      ctx.moveTo(a2.x, a2.y);
+      ctx.lineTo(b2.x, b2.y);
+      ctx.lineWidth = isMajor ? 2.0 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.40 : 0.16;
+      ctx.stroke();
+    }
+
+    // Active scan datum line directly on the base slab (u = uScan)
+    const sBack  = isoProject(uScan, -1, 0);
+    const sFront = isoProject(uScan,  1, 0);
+    ctx.globalAlpha = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(sBack.x, sBack.y);
+    ctx.lineTo(sFront.x, sFront.y);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+    ctx.restore();
+
+    // Perimeter border
+    ctx.beginPath();
+    ctx.moveTo(pTop.x, pTop.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pLeft.x, pLeft.y);
+    ctx.closePath();
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Active scanner rail notch on left-front plinth edge (v = 1, u = uScan)
+    const railPt = isoProject(uScan, 1, 0);
+    ctx.fillStyle = COL_ACCENT;
+    ctx.fillRect(Math.round(railPt.x - 10), Math.round(railPt.y), 20, PLINTH_DEPTH);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(Math.round(railPt.x - 10), Math.round(railPt.y), 20, PLINTH_DEPTH);
+  }
+
+  function drawTerraces(phase, uCut) {
+    const isFrontPass = (uCut !== undefined && uCut !== null);
+
+    for (let k = 0; k < NUM_LEVELS; k++) {
+      const level = MIN_LVL + k * STEP_H;
+      const zTop = level;
+      const zBot = k === 0 ? 0 : (MIN_LVL + (k - 1) * STEP_H);
+      const wallDropPx = Math.max(8, (zTop - zBot) * SCALE_Z);
+
+      const loops = extractContourLoops(level);
+      if (loops.length === 0) continue;
+
+      const projLoops = loops.map((loop) =>
+        loop.map((pt) => isoProject(pt.u, pt.v, zTop))
+      );
+
+      const wallQuads = [];
+      for (let li = 0; li < loops.length; li++) {
+        const loopUV = loops[li];
+        const len = loopUV.length;
+
+        for (let i = 0; i < len; i++) {
+          const iNext = (i + 1) % len;
+          let u0 = loopUV[i].u, v0 = loopUV[i].v;
+          let u1 = loopUV[iNext].u, v1 = loopUV[iNext].v;
+
+          // Exact 3D half-space clipping (u >= uCut) for front-occlusion pass
+          if (isFrontPass) {
+            if (u0 < uCut && u1 < uCut) continue;
+            if (u0 < uCut && u1 >= uCut) {
+              const frac = (uCut - u0) / (u1 - u0 || 1e-9);
+              u0 = uCut;
+              v0 = v0 + frac * (v1 - v0);
+            } else if (u1 < uCut && u0 >= uCut) {
+              const frac = (uCut - u0) / (u1 - u0 || 1e-9);
+              u1 = uCut;
+              v1 = v0 + frac * (v1 - v0);
+            }
+          }
+
+          const p0 = isoProject(u0, v0, zTop);
+          const p1 = isoProject(u1, v1, zTop);
+          if (Math.hypot(p1.x - p0.x, p1.y - p0.y) < 0.5) continue;
+
+          const midU = 0.5 * (u0 + u1);
+          const midV = 0.5 * (v0 + v1);
+          const grad = evalGradient(midU, midV, phase);
+          const outU = -grad.dhdu;
+          const outV = -grad.dhdv;
+          const nx = (outU - outV) * SCALE_X;
+          const ny = (outU + outV) * SCALE_Y;
+          if (ny <= 0) continue;
+
+          const nLen = Math.hypot(nx, ny) || 1;
+          const dotLight = (nx / nLen) * (-0.78) + (ny / nLen) * (-0.62);
+          let shadeNorm = (1 - (dotLight * 0.5 + 0.5));
+          shadeNorm = Math.min(1, Math.max(0, shadeNorm * 0.85 + (1 - k / NUM_LEVELS) * 0.18));
+          const dIdx = Math.max(1, Math.min(6, Math.round(shadeNorm * 5) + 1));
+
+          wallQuads.push({
+            x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y,
+            midY: 0.5 * (p0.y + p1.y), dIdx
+          });
+        }
+      }
+
+      wallQuads.sort((a, b) => a.midY - b.midY);
+
+      for (let q = 0; q < wallQuads.length; q++) {
+        const wq = wallQuads[q];
+        ctx.beginPath();
+        ctx.moveTo(wq.x0, wq.y0);
+        ctx.lineTo(wq.x1, wq.y1);
+        ctx.lineTo(wq.x1, wq.y1 + wallDropPx + 1.5);
+        ctx.lineTo(wq.x0, wq.y0 + wallDropPx + 1.5);
+        ctx.closePath();
+        ctx.fillStyle = ditherPatterns[wq.dIdx];
+        ctx.fill();
+      }
+
+      ctx.beginPath();
+      for (let q = 0; q < wallQuads.length; q++) {
+        const wq = wallQuads[q];
+        ctx.moveTo(wq.x0, wq.y0 + wallDropPx);
+        ctx.lineTo(wq.x1, wq.y1 + wallDropPx);
+      }
+      ctx.lineWidth = (k % 3 === 0) ? 2.5 : 1.6;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Top terrace cap: clipped strictly to u >= uCut in front-occlusion pass
+      ctx.save();
+      if (isFrontPass) {
+        const cA = isoProject(uCut, -2.5, zTop);
+        const cB = isoProject(uCut,  2.5, zTop);
+        const cC = isoProject(uCut + 6.0,  2.5, zTop);
+        const cD = isoProject(uCut + 6.0, -2.5, zTop);
+        ctx.beginPath();
+        ctx.moveTo(cA.x, cA.y);
+        ctx.lineTo(cB.x, cB.y);
+        ctx.lineTo(cC.x, cC.y);
+        ctx.lineTo(cD.x, cD.y);
+        ctx.closePath();
+        ctx.clip();
+      }
+
+      ctx.beginPath();
+      for (let li = 0; li < projLoops.length; li++) {
+        const pts = projLoops[li];
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+      }
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill('evenodd');
+      ctx.lineWidth = (k % 3 === 0) ? 3.2 : 2.0;
+      ctx.strokeStyle = COL_INK;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw Vertical Cutting Plane (u = uScan) draped over Isometric Terrain
+  // ---------------------------------------------------------------------------
+  function sampleSliceProfile(uScan, phase) {
+    const N = 120;
+    const samples = [];
+    let maxH = 0;
+    let maxIdx = 0;
+    let sumH = 0;
+    let maxSlope = 0;
+
+    for (let i = 0; i <= N; i++) {
+      const frac = i / N;
+      const v = -1 + 2 * frac;
+      const h = evalHeight(uScan, v, phase);
+      samples.push({ frac, v, h });
+      sumH += h;
+      if (h > maxH) {
+        maxH = h;
+        maxIdx = i;
+      }
+      if (i > 0) {
+        const dh = Math.abs(h - samples[i - 1].h);
+        const dv = 2 / N;
+        const slopeDeg = Math.atan(dh / dv) * (180 / Math.PI);
+        if (slopeDeg > maxSlope) maxSlope = slopeDeg;
+      }
+    }
+
+    return {
+      samples,
+      maxH,
+      maxFrac: samples[maxIdx].frac,
+      maxV: samples[maxIdx].v,
+      meanH: sumH / (N + 1),
+      maxSlopeDeg: maxSlope
+    };
+  }
+
+  function drawCuttingPlane(uScan, profile) {
+    const gantryTopZ = 1.24;
+    const pBackBase  = isoProject(uScan, -1, 0);
+    const pFrontBase = isoProject(uScan,  1, 0);
+    const pBackTop   = isoProject(uScan, -1, gantryTopZ);
+    const pFrontTop  = isoProject(uScan,  1, gantryTopZ);
+
+    // 1. Vertical scanner gantry frame posts & top beam
+    ctx.beginPath();
+    ctx.moveTo(pBackBase.x, pBackBase.y);
+    ctx.lineTo(pBackTop.x, pBackTop.y);
+    ctx.lineTo(pFrontTop.x, pFrontTop.y);
+    ctx.lineTo(pFrontBase.x, pFrontBase.y);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+
+    // Subtle vertical laser scan ticks dropping from gantry beam to terrain surface
+    ctx.beginPath();
+    for (let i = 6; i < profile.samples.length - 6; i += 6) {
+      const s = profile.samples[i];
+      const ptTop  = isoProject(uScan, s.v, gantryTopZ);
+      const ptSurf = isoProject(uScan, s.v, s.h);
+      ctx.moveTo(ptTop.x, ptTop.y);
+      ctx.lineTo(ptSurf.x, ptSurf.y);
+    }
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+
+    // 2. Draped Vermilion intersection curve tracing exact terrain height at u = uScan
+    const curvePts = profile.samples.map((s) => isoProject(uScan, s.v, s.h));
+
+    // Crisp Ink casing so red intersection line pops unmistakably over white paper terraces
+    ctx.beginPath();
+    ctx.moveTo(curvePts[0].x, curvePts[0].y);
+    for (let i = 1; i < curvePts.length; i++) ctx.lineTo(curvePts[i].x, curvePts[i].y);
+    ctx.lineWidth = 11;
+    ctx.strokeStyle = COL_INK;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(curvePts[0].x, curvePts[0].y);
+    for (let i = 1; i < curvePts.length; i++) ctx.lineTo(curvePts[i].x, curvePts[i].y);
+    ctx.lineWidth = 6.5;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+
+    // 3. Peak highlight beacon on the 3D slice curve
+    if (profile.maxH > 0.05) {
+      const peakPt = isoProject(uScan, profile.maxV, profile.maxH);
+      ctx.beginPath();
+      ctx.arc(peakPt.x, peakPt.y, 12, 0, TAU);
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(peakPt.x, peakPt.y, 5.5, 0, TAU);
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fill();
+    }
+
+    // 4. Crisp corner triangles on top of gantry posts
+    const drawCornerDiamond = (pt) => {
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y - 11);
+      ctx.lineTo(pt.x + 11, pt.y);
+      ctx.lineTo(pt.x, pt.y + 11);
+      ctx.lineTo(pt.x - 11, pt.y);
+      ctx.closePath();
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+    };
+    drawCornerDiamond(pBackTop);
+    drawCornerDiamond(pFrontTop);
+
+    return { anchorOut: pFrontBase };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw Orthogonal Data Connector + Right-Side 2D Cross-Section Profile Panel
+  // ---------------------------------------------------------------------------
+  function drawCrossSectionPanel(uScan, scanNorm, profile, anchorOut) {
+    // Panel bounds (generous right & bottom safe margin >= 260px)
+    const px = 2360;
+    const py = 540;
+    const pw = 1200;
+    const ph = 1140;
+
+    // 1. Spatial Continuity Connector Line from active scanner rail -> 2D Panel
+    const connStartX = anchorOut.x;
+    const connStartY = anchorOut.y + PLINTH_DEPTH;
+    const connEndX   = px;
+    const connEndY   = py + 540;
+    const elbowX     = Math.max(connStartX + 70, 2170);
+
+    // Ink casing + Vermilion core orthogonal connector
+    ctx.beginPath();
+    ctx.moveTo(connStartX, connStartY);
+    ctx.lineTo(connStartX, Math.max(connStartY + 56, 1790));
+    ctx.lineTo(elbowX, Math.max(connStartY + 56, 1790));
+    ctx.lineTo(elbowX, connEndY);
+    ctx.lineTo(connEndX, connEndY);
+    ctx.lineWidth = 8;
+    ctx.strokeStyle = COL_INK;
+    ctx.lineJoin = 'miter';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(connStartX, connStartY);
+    ctx.lineTo(connStartX, Math.max(connStartY + 56, 1790));
+    ctx.lineTo(elbowX, Math.max(connStartY + 56, 1790));
+    ctx.lineTo(elbowX, connEndY);
+    ctx.lineTo(connEndX, connEndY);
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+
+    // Terminal connector node on panel left edge
+    ctx.fillStyle = COL_ACCENT;
+    ctx.fillRect(connEndX - 14, connEndY - 14, 28, 28);
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(connEndX - 14, connEndY - 14, 28, 28);
+
+    // 2. Main 2D Panel Neo-Brutalist Frame (100% opaque, hard ink offset shadow)
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(px + 12, py + 12, pw, ph);
+
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(px, py, pw, ph);
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(px, py, pw, ph);
+
+    // 3. Header Strip
+    const hdrH = 88;
+    ctx.fillStyle = COL_ACCENT;
+    ctx.fillRect(px + 4.5, py + 4.5, 136, hdrH - 4.5);
+    ctx.beginPath();
+    ctx.moveTo(px, py + hdrH);
+    ctx.lineTo(px + pw, py + hdrH);
+    ctx.moveTo(px + 140, py);
+    ctx.lineTo(px + 140, py + hdrH);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    ctx.font = '700 32px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillText('SEC', px + 72, py + hdrH * 0.5 + 1);
+
+    // Axis scan coordinate readout (tabular, signed)
+    const uSign = uScan >= 0 ? '+' : '-';
+    const uStr = `${uSign}${Math.abs(uScan).toFixed(2)}`;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = COL_INK;
+    ctx.fillText(`SLICE AXIS  U ${uStr}`, px + 174, py + hdrH * 0.5 + 1);
+
+    // Compact horizontal scan position indicator inside header right
+    const barW = 240;
+    const barH = 22;
+    const barX = px + pw - barW - 36;
+    const barY = py + (hdrH - barH) * 0.5;
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(barX, barY, barW, barH);
+    const markerX = barX + 12 + scanNorm * (barW - 24);
+    ctx.fillStyle = COL_ACCENT;
+    ctx.fillRect(Math.round(markerX - 10), barY + 3, 20, barH - 6);
+
+    // 4. 2D Elevation Cross-Section Chart Area
+    const gx = px + 108;
+    const gy = py + hdrH + 56;
+    const gw = pw - 156;
+    const gh = 670;
+
+    // Chart background frame
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(gx, gy, gw, gh);
+
+    // Horizontal elevation grid lines (0M .. 3000M in 6 steps)
+    const MAX_GRAPH_H = 1.20;
+    const H_TICKS = 6;
+    ctx.font = '700 22px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+    ctx.textBaseline = 'middle';
+
+    for (let k = 0; k <= H_TICKS; k++) {
+      const fy = gy + gh - (k / H_TICKS) * gh;
+      ctx.beginPath();
+      ctx.moveTo(gx, fy);
+      ctx.lineTo(gx + gw, fy);
+      ctx.lineWidth = (k % 2 === 0) ? 2.0 : 1.0;
+      ctx.strokeStyle = COL_INK;
+      ctx.globalAlpha = (k % 2 === 0) ? 0.38 : 0.16;
+      ctx.stroke();
+
+      if (k % 2 === 0) {
+        ctx.globalAlpha = 1.0;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = COL_INK;
+        const elevLabel = `${k * 500}`;
+        ctx.fillText(elevLabel, gx - 18, fy);
+      }
+    }
+
+    // Vertical grid lines (8 divisions matching isometric V axis A..H)
+    const V_LABELS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+    for (let k = 0; k <= 8; k++) {
+      const fx = gx + (k / 8) * gw;
+      ctx.beginPath();
+      ctx.moveTo(fx, gy);
+      ctx.lineTo(fx, gy + gh);
+      ctx.lineWidth = (k % 2 === 0) ? 2.0 : 1.0;
+      ctx.strokeStyle = COL_INK;
+      ctx.globalAlpha = (k % 2 === 0) ? 0.35 : 0.14;
+      ctx.stroke();
+
+      if (k < 8) {
+        ctx.globalAlpha = 1.0;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = COL_INK;
+        ctx.fillText(V_LABELS[k], gx + ((k + 0.5) / 8) * gw, gy + gh + 32);
+      }
+    }
+    ctx.globalAlpha = 1.0;
+
+    // 5. Real-Time Morphing Cross-Section Polygon with 1-Bit Dithered Fill
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(gx, gy, gw, gh);
+    ctx.clip();
+
+    // Build closed fill path under elevation curve
+    ctx.beginPath();
+    ctx.moveTo(gx, gy + gh);
+    for (let i = 0; i < profile.samples.length; i++) {
+      const s = profile.samples[i];
+      const sx = gx + s.frac * gw;
+      const sy = gy + gh - (s.h / MAX_GRAPH_H) * gh;
+      ctx.lineTo(sx, sy);
+    }
+    ctx.lineTo(gx + gw, gy + gh);
+    ctx.closePath();
+
+    // Base 1-bit Bayer dither fill under the terrain slice
+    ctx.fillStyle = crossSectionDither;
+    ctx.fill();
+
+    // Internal horizontal contour tier lines clipped strictly inside the terrain slice
+    ctx.save();
+    ctx.clip();
+    for (let k = 0; k < NUM_LEVELS; k++) {
+      const lvl = MIN_LVL + k * STEP_H;
+      const ly = gy + gh - (lvl / MAX_GRAPH_H) * gh;
+      ctx.beginPath();
+      ctx.moveTo(gx, ly);
+      ctx.lineTo(gx + gw, ly);
+      ctx.lineWidth = (k % 3 === 0) ? 2.4 : 1.3;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Bold Vermilion top profile stroke + Ink casing
+    ctx.beginPath();
+    for (let i = 0; i < profile.samples.length; i++) {
+      const s = profile.samples[i];
+      const sx = gx + s.frac * gw;
+      const sy = gy + gh - (s.h / MAX_GRAPH_H) * gh;
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.lineWidth = 10;
+    ctx.strokeStyle = COL_INK;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    ctx.lineWidth = 5.5;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+
+    // Peak crosshair tracker inside 2D chart
+    if (profile.maxH > 0.04) {
+      const pkX = gx + profile.maxFrac * gw;
+      const pkY = gy + gh - (profile.maxH / MAX_GRAPH_H) * gh;
+
+      ctx.save();
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(gx, pkY);
+      ctx.lineTo(gx + gw, pkY);
+      ctx.moveTo(pkX, gy);
+      ctx.lineTo(pkX, gy + gh);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = COL_ACCENT;
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.beginPath();
+      ctx.arc(pkX, pkY, 10, 0, TAU);
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill();
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(pkX, pkY, 4.5, 0, TAU);
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Crisp chart outer border
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(gx, gy, gw, gh);
+
+    // 6. Footer Metric Strip (3 Quantized Tabular Number Tickers)
+    const footY = py + ph - 210;
+    const footH = 166;
+    const footX = px + 44;
+    const footW = pw - 88;
+    const colW  = footW / 3;
+
+    // Quantized stepped values (survey instrument feel)
+    const maxElevM  = Math.round((profile.maxH * 2500) / 5) * 5;
+    const meanElevM = Math.round((profile.meanH * 2500) / 5) * 5;
+    const slopeDeg  = (Math.round(profile.maxSlopeDeg * 2) * 0.5).toFixed(1).padStart(4, '0');
+
+    const metrics = [
+      { label: 'MAX ELEV', value: `${String(maxElevM).padStart(4, '0')}M`, accent: true },
+      { label: 'MEAN',     value: `${String(meanElevM).padStart(4, '0')}M`, accent: false },
+      { label: 'MAX SLOPE', value: `${slopeDeg}°`, accent: false }
+    ];
+
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(footX, footY, footW, footH);
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(footX, footY, footW, footH);
+
+    for (let m = 0; m < 3; m++) {
+      const mx = footX + m * colW;
+      if (m > 0) {
+        ctx.beginPath();
+        ctx.moveTo(mx, footY);
+        ctx.lineTo(mx, footY + footH);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = COL_INK;
+        ctx.stroke();
+      }
+
+      // Label
+      ctx.font = '700 22px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = COL_INK;
+      ctx.fillText(metrics[m].label, mx + 26, footY + 26);
+
+      // Small accent square on first metric
+      if (metrics[m].accent) {
+        ctx.fillStyle = COL_ACCENT;
+        ctx.fillRect(mx + colW - 44, footY + 28, 18, 18);
+      }
+
+      // Big tabular value
+      ctx.font = '700 54px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+      ctx.textBaseline = 'bottom';
+      ctx.fillStyle = metrics[m].accent ? COL_ACCENT : COL_INK;
+      ctx.fillText(metrics[m].value, mx + 26, footY + footH - 24);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function (8s Yoyo Cosine Seamless Loop)
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+
+    // Alternate (yoyo) ease-in-out position: 0 at t=0, 1 at t=4s, 0 at t=8s (zero velocity at ends)
+    const scanNorm = 0.5 - 0.5 * Math.cos(phase);
+    const uScan = -0.84 + scanNorm * 1.68;
+
+    // 1. Solid Chroma Key Background (#00FF00)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Populate deterministic terrain heightfield
+    populateField(phase);
+
+    // 3. Left-center isometric plinth & back-half dithered terraces
+    drawPlinthAndGrid(uScan);
+    drawTerraces(phase);
+
+    // 4. Sample real-time cross-section slice at u = uScan
+    const profile = sampleSliceProfile(uScan, phase);
+
+    // 5. Draw vertical cutting plane & draped Vermilion slice line
+    const { anchorOut } = drawCuttingPlane(uScan, profile);
+
+    // 5b. True 2.5D Front-Occlusion Pass: re-draw terrain strictly in front of cutting plane (u > uScan)
+    //     so any mountain peaks closer to the camera naturally hide the scan line & ticks behind them
+    drawTerraces(phase, uScan + 0.012);
+
+    // 6. Draw right-side 2D cross-section profile panel & continuity connector
+    drawCrossSectionPanel(uScan, scanNorm, profile, anchorOut);
+  }
+
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(2.4); // Representative dramatic twin-peak scan slice
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      render((now - startTime) * 0.001);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

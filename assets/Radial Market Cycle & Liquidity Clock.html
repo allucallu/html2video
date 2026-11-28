@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Radial Market Cycle & Liquidity Clock — Thermal Dither Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Locked 4K Canvas Specification (3840x2160, Pure #000000 Screen/Luma Ready)
+  // ---------------------------------------------------------------------------
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 12.0; // seconds, deterministic seamless loop
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: 1-Bit Thermal Ticker & Dithered Ledger
+  const COL_BG      = '#000000'; // Pure Black (Screen / Add / Luma Matte)
+  const COL_IVORY   = '#F5F5F0'; // Crisp Ivory
+  const COL_CRIMSON = '#FF3B30'; // Signal Crimson
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  const FONT_MONO = '"JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", monospace';
+
+  // ---------------------------------------------------------------------------
+  // 1-Bit Ordered Bayer 4x4 Patterns (6 discrete density tiers, 4x4px at 4K)
+  // ---------------------------------------------------------------------------
+  const BAYER_4X4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  function createBayerPattern(color, threshold, dotSize) {
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_BG;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = color;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < threshold) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  }
+
+  const IVORY_TIERS = [
+    createBayerPattern(COL_IVORY, 1, 4),
+    createBayerPattern(COL_IVORY, 3, 4),
+    createBayerPattern(COL_IVORY, 6, 4),
+    createBayerPattern(COL_IVORY, 9, 4),
+    createBayerPattern(COL_IVORY, 12, 4),
+    createBayerPattern(COL_IVORY, 15, 4)
+  ];
+
+  const CRIMSON_TIERS = [
+    createBayerPattern(COL_CRIMSON, 4, 4),
+    createBayerPattern(COL_CRIMSON, 8, 4),
+    createBayerPattern(COL_CRIMSON, 12, 4)
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Layout Geometry at 3840x2160 (Safe Margins: 200px L/R, 140px T/B)
+  // ---------------------------------------------------------------------------
+  const FRAME_X = 200;
+  const FRAME_Y = 140;
+  const FRAME_W = 3440;
+  const FRAME_H = 1880;
+
+  // Main Radial Dial centered left-of-center to balance the right telemetry panel
+  const CX = 1360;
+  const CY = 1080;
+
+  const R_OUTER_TICK = 790;
+  const R_RING1_OUT  = 720; // Main 12-sector liquidity ring
+  const R_RING1_IN   = 505;
+  const R_RING2_OUT  = 465; // Inner 24-subsector volatility wave ring
+  const R_RING2_IN   = 290;
+  const R_CORE       = 240;
+
+  // Right Telemetry Readout Panel
+  const PANEL_X = 2420;
+  const PANEL_Y = 440;
+  const PANEL_W = 1060;
+  const PANEL_H = 1280;
+
+  // Deterministic 12 Market Session Sectors (Peak liquidity windows at S-03 & S-09)
+  const SECTORS = [
+    { id: 'S-01', baseLiq: 0.42, peak: false },
+    { id: 'S-02', baseLiq: 0.64, peak: false },
+    { id: 'S-03', baseLiq: 0.94, peak: true  }, // Peak Window 1
+    { id: 'S-04', baseLiq: 0.72, peak: false },
+    { id: 'S-05', baseLiq: 0.56, peak: false },
+    { id: 'S-06', baseLiq: 0.48, peak: false },
+    { id: 'S-07', baseLiq: 0.58, peak: false },
+    { id: 'S-08', baseLiq: 0.78, peak: false },
+    { id: 'S-09', baseLiq: 0.96, peak: true  }, // Peak Window 2
+    { id: 'S-10', baseLiq: 0.68, peak: false },
+    { id: 'S-11', baseLiq: 0.50, peak: false },
+    { id: 'S-12', baseLiq: 0.38, peak: false }
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Drawing Helpers
+  // ---------------------------------------------------------------------------
+  function drawDashedLine(x1, y1, x2, y2, dash, gap, color, lw) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.setLineDash([dash, gap]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function traceAnnularSector(cx, cy, rIn, rOut, a0, a1) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, rOut, a0, a1, false);
+    ctx.arc(cx, cy, rIn, a1, a0, true);
+    ctx.closePath();
+  }
+
+  function drawOuterCalibrationRing(phase) {
+    // Counter-rotates exactly -30 deg (-TAU/12) per 12s -> 12-fold symmetry = seamless loop!
+    const rot = -(phase / 12);
+
+    ctx.save();
+    ctx.translate(CX, CY);
+    ctx.rotate(rot);
+
+    // Outer dashed boundary circle
+    ctx.save();
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([12, 12]);
+    ctx.beginPath();
+    ctx.arc(0, 0, R_OUTER_TICK + 34, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+
+    // 72 precision 5-degree mechanical tick marks (12-fold symmetric!)
+    const totalTicks = 72;
+    for (let k = 0; k < totalTicks; k++) {
+      const a = (k / totalTicks) * TAU - Math.PI * 0.5;
+      const isMajor = (k % 6 === 0); // every 30 degrees (12 major ticks)
+      const isMid   = (k % 3 === 0);
+      const len = isMajor ? 42 : (isMid ? 24 : 14);
+      const r0 = R_OUTER_TICK - len;
+      const r1 = R_OUTER_TICK;
+
+      ctx.strokeStyle = COL_IVORY;
+      ctx.lineWidth = isMajor ? 4 : (isMid ? 2.5 : 1.8);
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
+      ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
+      ctx.stroke();
+
+      // Tiny square vernier notch on every 30-degree major tick
+      if (isMajor) {
+        const rx = Math.cos(a) * (R_OUTER_TICK + 16);
+        const ry = Math.sin(a) * (R_OUTER_TICK + 16);
+        ctx.fillStyle = COL_IVORY;
+        ctx.fillRect(rx - 5, ry - 5, 10, 10);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawRadialDitherRings(phase) {
+    // Main sweep needle angle (0 at top -PI/2, moving clockwise 360 deg per 12s)
+    const sweepOffset = phase; // 0 .. TAU
+    const sectorSpan = TAU / 12;
+    const gapAngle = 0.022;
+
+    // 1. Main 12-Sector Liquidity Ring (r = 505..720) with 1-Bit Follow-Through Decay Trail
+    for (let s = 0; s < 12; s++) {
+      const sec = SECTORS[s];
+      const aCenter = s * sectorSpan + sectorSpan * 0.5;
+      const a0 = -Math.PI * 0.5 + s * sectorSpan + gapAngle;
+      const a1 = -Math.PI * 0.5 + (s + 1) * sectorSpan - gapAngle;
+
+      // Circular angular distance behind the sweep needle (0 = just swept, TAU = about to be swept)
+      let lag = (sweepOffset - aCenter) % TAU;
+      if (lag < 0) lag += TAU;
+
+      // Stepped radar follow-through decay over 180 degrees behind the needle
+      const decayRaw = Math.max(0, 1 - lag / (TAU * 0.55));
+      const steppedDecay = Math.floor(decayRaw * 6) / 6;
+      const isJustSwept = (lag < sectorSpan * 1.05);
+
+      const dynDensity = Math.min(1, sec.baseLiq * 0.55 + steppedDecay * 0.55);
+      const tierIdx = Math.min(IVORY_TIERS.length - 1, Math.max(0, Math.floor(dynDensity * IVORY_TIERS.length)));
+
+      const useCrimson = sec.peak && (steppedDecay > 0.25 || isJustSwept);
+      const fillPat = useCrimson
+        ? CRIMSON_TIERS[Math.min(2, Math.floor(steppedDecay * 3))]
+        : IVORY_TIERS[tierIdx];
+
+      traceAnnularSector(CX, CY, R_RING1_IN, R_RING1_OUT, a0, a1);
+      ctx.fillStyle = fillPat;
+      ctx.fill();
+
+      ctx.strokeStyle = isJustSwept ? COL_CRIMSON : COL_IVORY;
+      ctx.lineWidth = isJustSwept ? 5 : 3;
+      ctx.stroke();
+
+      // Static sector index label right outside R_RING1_OUT + 30 (only on cardinal/even? No, inside outer margin!)
+      const lblA = -Math.PI * 0.5 + aCenter;
+      const lblR = (R_RING1_IN + R_RING1_OUT) * 0.5;
+      const lx = CX + Math.cos(lblA) * lblR;
+      const ly = CY + Math.sin(lblA) * lblR;
+
+      // Crisp black backing pill so sector code is 100% legible over Bayer dots
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(Math.round(lx - 34), Math.round(ly - 20), 68, 40);
+      ctx.strokeStyle = isJustSwept ? COL_CRIMSON : COL_IVORY;
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(Math.round(lx - 34), Math.round(ly - 20), 68, 40);
+
+      ctx.font = `700 22px ${FONT_MONO}`;
+      ctx.fillStyle = (sec.peak || isJustSwept) ? COL_CRIMSON : COL_IVORY;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(s + 1).padStart(2, '0'), lx, ly + 1);
+    }
+
+    // 2. Inner 24-Subsector Radial Volatility Wave Ring (r = 290..465)
+    const subCount = 24;
+    const subSpan = TAU / subCount;
+    for (let k = 0; k < subCount; k++) {
+      const aCenter = k * subSpan + subSpan * 0.5;
+      const a0 = -Math.PI * 0.5 + k * subSpan + 0.018;
+      const a1 = -Math.PI * 0.5 + (k + 1) * subSpan - 0.018;
+
+      // Periodic radial amplitude modulated by phase & sector index
+      const amp = 0.52 + 0.28 * Math.sin(2 * aCenter - phase) + 0.16 * Math.cos(3 * aCenter + phase);
+      const qAmp = Math.floor(Math.max(0.15, Math.min(1, amp)) * 8) / 8;
+      const rBarOut = R_RING2_IN + qAmp * (R_RING2_OUT - R_RING2_IN);
+
+      let lag = (sweepOffset - aCenter) % TAU;
+      if (lag < 0) lag += TAU;
+      const isHot = (lag < subSpan * 2.2) && qAmp > 0.72;
+
+      traceAnnularSector(CX, CY, R_RING2_IN, rBarOut, a0, a1);
+      ctx.fillStyle = isHot ? CRIMSON_TIERS[2] : IVORY_TIERS[qAmp > 0.65 ? 4 : 2];
+      ctx.fill();
+
+      ctx.strokeStyle = isHot ? COL_CRIMSON : COL_IVORY;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+    }
+
+    // 3. Central Instrument Core Readout (r = 240)
+    ctx.beginPath();
+    ctx.arc(CX, CY, R_CORE, 0, TAU);
+    ctx.fillStyle = COL_BG;
+    ctx.fill();
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Inner dashed circle
+    ctx.save();
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([8, 8]);
+    ctx.beginPath();
+    ctx.arc(CX, CY, R_CORE - 28, 0, TAU);
+    ctx.stroke();
+    ctx.restore();
+
+    // Quantized Azimuth Degree Readout at Dead Center
+    const deg = Math.floor((phase / TAU) * 360) % 360;
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('AZIMUTH', CX, CY - 54);
+
+    ctx.font = `700 72px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText(`${String(deg).padStart(3, '0')}°`, CX, CY + 8);
+
+    ctx.font = `700 20px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText('12S CYCLE', CX, CY + 68);
+
+    // 4. Signal Crimson Linear Sweep Needle
+    const needleA = -Math.PI * 0.5 + sweepOffset;
+    const nx = Math.cos(needleA);
+    const ny = Math.sin(needleA);
+
+    // Main radial sweep line from core rim to outer tick ring
+    ctx.strokeStyle = COL_CRIMSON;
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(CX + nx * R_CORE, CY + ny * R_CORE);
+    ctx.lineTo(CX + nx * (R_OUTER_TICK + 42), CY + ny * (R_OUTER_TICK + 42));
+    ctx.stroke();
+
+    // Outer needle tip triangle marker
+    const tipR = R_OUTER_TICK + 50;
+    const perpX = -ny;
+    const perpY = nx;
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.beginPath();
+    ctx.moveTo(CX + nx * tipR, CY + ny * tipR);
+    ctx.lineTo(CX + nx * (tipR + 26) + perpX * 14, CY + ny * (tipR + 26) + perpY * 14);
+    ctx.lineTo(CX + nx * (tipR + 26) - perpX * 14, CY + ny * (tipR + 26) - perpY * 14);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawTelemetryPanel(phase) {
+    const activeSectorIdx = Math.floor((phase / TAU) * 12) % 12;
+    const sec = SECTORS[activeSectorIdx];
+    const deg = Math.floor((phase / TAU) * 360) % 360;
+
+    // Dashed horizontal bridge connecting dial right edge to telemetry panel
+    drawDashedLine(CX + R_OUTER_TICK + 50, CY, PANEL_X, CY, 14, 10, COL_IVORY, 3);
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.fillRect(PANEL_X - 10, CY - 10, 20, 20);
+
+    // Main Panel Frame
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H);
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(PANEL_X, PANEL_Y, PANEL_W, PANEL_H);
+
+    // Header Section
+    ctx.fillStyle = sec.peak ? COL_CRIMSON : COL_IVORY;
+    ctx.fillRect(PANEL_X + 36, PANEL_Y + 38, 36, 36);
+
+    ctx.font = `700 34px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('CYCLE // CLOCK-04', PANEL_X + 94, PANEL_Y + 56);
+
+    drawDashedLine(PANEL_X, PANEL_Y + 112, PANEL_X + PANEL_W, PANEL_Y + 112, 12, 10, COL_IVORY, 3);
+
+    // Active Sector Large Readout
+    const y1 = PANEL_Y + 170;
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText('ACTIVE SECTOR', PANEL_X + 36, y1);
+
+    ctx.font = `700 108px ${FONT_MONO}`;
+    ctx.fillStyle = sec.peak ? COL_CRIMSON : COL_IVORY;
+    ctx.fillText(sec.id, PANEL_X + 36, y1 + 92);
+
+    // Peak Status Badge right of sector ID
+    const bX = PANEL_X + 430;
+    const bY = y1 + 48;
+    const bW = 580;
+    const bH = 84;
+    ctx.fillStyle = sec.peak ? CRIMSON_TIERS[1] : IVORY_TIERS[1];
+    ctx.fillRect(bX, bY, bW, bH);
+    ctx.strokeStyle = sec.peak ? COL_CRIMSON : COL_IVORY;
+    ctx.lineWidth = 3.5;
+    ctx.strokeRect(bX, bY, bW, bH);
+
+    // Clean black backing pill for badge text
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(bX + 20, bY + 18, bW - 40, bH - 36);
+    ctx.font = `700 28px ${FONT_MONO}`;
+    ctx.fillStyle = sec.peak ? COL_CRIMSON : COL_IVORY;
+    ctx.textAlign = 'center';
+    ctx.fillText(sec.peak ? 'PEAK LIQUIDITY WINDOW' : 'STANDARD SESSION FLOW', bX + bW * 0.5, bY + bH * 0.5 + 2);
+
+    drawDashedLine(PANEL_X, PANEL_Y + 356, PANEL_X + PANEL_W, PANEL_Y + 356, 12, 10, COL_IVORY, 3);
+
+    // Live Quantized Liquidity Density Bar + Numeric Readout
+    const y2 = PANEL_Y + 412;
+    const liqVal = Math.min(0.99, sec.baseLiq + 0.04 * Math.sin(phase * 4));
+    const quantLiq = (Math.round(liqVal * 50) / 50).toFixed(2);
+
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.fillText('LIQUIDITY DENSITY INDEX', PANEL_X + 36, y2);
+
+    ctx.font = `700 44px ${FONT_MONO}`;
+    ctx.fillStyle = sec.peak ? COL_CRIMSON : COL_IVORY;
+    ctx.textAlign = 'right';
+    ctx.fillText(quantLiq, PANEL_X + PANEL_W - 36, y2 + 4);
+
+    const barX = PANEL_X + 36;
+    const barY = y2 + 54;
+    const barW = PANEL_W - 72;
+    const barH = 68;
+    const fillW = Math.round(liqVal * barW);
+
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = sec.peak ? CRIMSON_TIERS[2] : IVORY_TIERS[4];
+    ctx.fillRect(barX, barY, fillW, barH);
+    ctx.strokeStyle = sec.peak ? COL_CRIMSON : COL_IVORY;
+    ctx.lineWidth = 3.5;
+    ctx.strokeRect(barX, barY, barW, barH);
+
+    // 10-step scale ticks below density bar
+    for (let k = 0; k <= 10; k++) {
+      const tx = barX + (k / 10) * barW;
+      ctx.strokeStyle = COL_IVORY;
+      ctx.lineWidth = k % 5 === 0 ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(tx, barY + barH);
+      ctx.lineTo(tx, barY + barH + (k % 5 === 0 ? 18 : 10));
+      ctx.stroke();
+    }
+
+    drawDashedLine(PANEL_X, PANEL_Y + 596, PANEL_X + PANEL_W, PANEL_Y + 596, 12, 10, COL_IVORY, 3);
+
+    // 12-Sector Status Matrix Grid (4 cols x 3 rows) synced with Dial Needle
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.fillText('12-SECTOR ROTATION MATRIX', PANEL_X + 36, PANEL_Y + 650);
+
+    const gX = PANEL_X + 36;
+    const gY = PANEL_Y + 696;
+    const gCols = 4;
+    const gRows = 3;
+    const gGap = 20;
+    const cellW = (PANEL_W - 72 - (gCols - 1) * gGap) / gCols;
+    const cellH = 126;
+
+    for (let i = 0; i < 12; i++) {
+      const c = i % gCols;
+      const r = Math.floor(i / gCols);
+      const cx0 = Math.round(gX + c * (cellW + gGap));
+      const cy0 = Math.round(gY + r * (cellH + gGap));
+      const isCur = (i === activeSectorIdx);
+      const isPk  = SECTORS[i].peak;
+
+      ctx.fillStyle = isCur ? (isPk ? CRIMSON_TIERS[2] : IVORY_TIERS[4]) : COL_BG;
+      ctx.fillRect(cx0, cy0, cellW, cellH);
+
+      ctx.strokeStyle = (isCur || isPk) ? COL_CRIMSON : COL_IVORY;
+      ctx.lineWidth = isCur ? 4.5 : 2.5;
+      ctx.strokeRect(cx0, cy0, cellW, cellH);
+
+      // Clean center label box
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(cx0 + 18, cy0 + 22, cellW - 36, cellH - 44);
+
+      ctx.font = `700 28px ${FONT_MONO}`;
+      ctx.fillStyle = (isCur || isPk) ? COL_CRIMSON : COL_IVORY;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(SECTORS[i].id, cx0 + cellW * 0.5, cy0 + cellH * 0.42);
+
+      ctx.font = `700 20px ${FONT_MONO}`;
+      ctx.fillStyle = COL_IVORY;
+      ctx.fillText(SECTORS[i].baseLiq.toFixed(2), cx0 + cellW * 0.5, cy0 + cellH * 0.72);
+    }
+
+    // Bottom footer strip inside panel
+    drawDashedLine(PANEL_X, PANEL_Y + PANEL_H - 94, PANEL_X + PANEL_W, PANEL_Y + PANEL_H - 94, 12, 10, COL_IVORY, 3);
+    ctx.font = `700 24px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.fillText(`PHASE ${String(deg).padStart(3, '0')}°/360°`, PANEL_X + 36, PANEL_Y + PANEL_H - 46);
+
+    ctx.textAlign = 'right';
+    ctx.fillText('TDL-04', PANEL_X + PANEL_W - 36, PANEL_Y + PANEL_H - 46);
+  }
+
+  function drawOuterFrame() {
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(FRAME_X, FRAME_Y, FRAME_W, FRAME_H);
+
+    // Corner registration notches
+    const cl = 32;
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(FRAME_X - 14, FRAME_Y + cl); ctx.lineTo(FRAME_X - 14, FRAME_Y - 14); ctx.lineTo(FRAME_X + cl, FRAME_Y - 14);
+    ctx.moveTo(FRAME_X + FRAME_W - cl, FRAME_Y - 14); ctx.lineTo(FRAME_X + FRAME_W + 14, FRAME_Y - 14); ctx.lineTo(FRAME_X + FRAME_W + 14, FRAME_Y + cl);
+    ctx.moveTo(FRAME_X + FRAME_W + 14, FRAME_Y + FRAME_H - cl); ctx.lineTo(FRAME_X + FRAME_W + 14, FRAME_Y + FRAME_H + 14); ctx.lineTo(FRAME_X + FRAME_W - cl, FRAME_Y + FRAME_H + 14);
+    ctx.moveTo(FRAME_X + cl, FRAME_Y + FRAME_H + 14); ctx.lineTo(FRAME_X - 14, FRAME_Y + FRAME_H + 14); ctx.lineTo(FRAME_X - 14, FRAME_Y + FRAME_H - cl);
+    ctx.stroke();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+
+    // 1. Solid Pure Black Background (#000000)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Outer Calibration Ring, 1-Bit Radial Dither Rings & Sweep Needle
+    drawOuterCalibrationRing(phase);
+    drawRadialDitherRings(phase);
+
+    // 3. Right Telemetry Readout Panel & Outer Frame
+    drawTelemetryPanel(phase);
+    drawOuterFrame();
+  }
+
+  // Expose deterministic hooks for HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const params = new URLSearchParams(window.location.search);
+  const fixedT = params.get('t');
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (fixedT !== null && !Number.isNaN(parseFloat(fixedT))) {
+    render(parseFloat(fixedT));
+  } else if (reducedMotion) {
+    render(2.4);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

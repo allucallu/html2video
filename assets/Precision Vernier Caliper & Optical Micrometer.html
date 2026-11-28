@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>4K Precision Vernier Caliper & Optical Micrometer — Scientific Instruments Vol. 02</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      background-color: #000000;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="3840" height="2160"></canvas>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    // =========================================================================
+    // 1. KONFIGURASI 4K, MODE CLEAN/HUD & PARAMETER KALIBRASI
+    // =========================================================================
+    const WIDTH = 3840;
+    const HEIGHT = 2160;
+    const FPS = 60;
+    const DURATION_SEC = 16;
+    window.DURATION_SEC = DURATION_SEC;
+    window.DURATION = DURATION_SEC; // 1 siklus 4 titik kalibrasi = 16 detik (960 frame)
+    const TOTAL_FRAMES = FPS * DURATION_SEC;
+
+    const TWO_PI = Math.PI * 2;
+    const DEG2RAD = Math.PI / 180;
+
+    // Toggle Clean Version via query URL (?clean=1)
+    const urlParams = new URLSearchParams(window.location.search);
+    const SHOW_HUD = urlParams.get('clean') !== '1';
+
+    // Skala Geometris Jangka Sorong di Kanvas 4K
+    const PX_PER_MM = 16;          // 1 mm = 16 px (sangat tajam di 4K)
+    const MAX_MM = 130;            // Rentang skala utama 0 - 130 mm
+    const ZERO_X = 680;            // Koordinat X titik 0.00 mm (Rahang Tetap)
+    const BEAM_Y = 760;            // Posisi Y atas batang skala utama
+    const BEAM_H = 104;            // Tinggi batang skala utama
+    const BEAM_END_X = ZERO_X + MAX_MM * PX_PER_MM + 120; // 2880px
+
+    const JAW_BOTTOM_Y = 1470;     // Ujung bawah rahang ukur luar
+    const UPPER_JAW_TOP_Y = 585;   // Ujung atas rahang ukur dalam
+
+    // Posisi Sub-Instrumen Drum Mikrometer Optik (Kanan)
+    const MICRO_CX = 3270;
+    const MICRO_CY = 1120;
+    const MICRO_R = 235;
+
+    // 4 Titik Kalibrasi (mm) — Kembali ke titik awal agar 100% Seamless Loop
+    const STOPS_MM = [32.40, 94.85, 58.20, 116.50];
+
+    // =========================================================================
+    // 2. KOREOGRAFI GERAK DETERMINISTIK (MOVE + DWELL LOCK)
+    // =========================================================================
+    function easeInOutQuint(t) {
+      return t < 0.5
+        ? 16 * t * t * t * t * t
+        : 1 - Math.pow(-2 * t + 2, 5) / 2;
+    }
+
+    function getMeasurementState(progress) {
+      const segCount = STOPS_MM.length;
+      const scaled = progress * segCount;
+      const segIdx = Math.floor(scaled) % segCount;
+      const localT = scaled - Math.floor(scaled); // 0.0 -> 1.0 dalam 1 segmen
+
+      const fromVal = STOPS_MM[segIdx];
+      const toVal = STOPS_MM[(segIdx + 1) % segCount];
+
+      // 62% gerak presisi, 38% jeda kalibrasi (LOCKED)
+      const moveRatio = 0.62;
+      let currentMm = fromVal;
+      let lockStrength = 0; // 0 = bergerak, 1 = terkunci penuh
+
+      if (localT < moveRatio) {
+        const mt = localT / moveRatio;
+        currentMm = fromVal + (toVal - fromVal) * easeInOutQuint(mt);
+        // Transisi halus keluar dari lock di awal & masuk ke lock di akhir
+        if (mt < 0.08) lockStrength = 1 - mt / 0.08;
+        else if (mt > 0.92) lockStrength = (mt - 0.92) / 0.08;
+      } else {
+        currentMm = toVal;
+        lockStrength = 1;
+      }
+
+      // Kecepatan sesaat (untuk indikator mikro)
+      const isLocked = lockStrength > 0.85;
+      return { currentMm, lockStrength, isLocked, segIdx };
+    }
+
+    // =========================================================================
+    // 3. LAPISAN VISUAL INSTRUMEN
+    // =========================================================================
+
+    // Lapisan 1: Grid Referensi Halus & Marka Registrasi Sudut 4K
+    function drawBackgroundGrid() {
+      ctx.save();
+
+      // Grid latar ultra-tipis (setiap 10 mm = 160 px sejajar dengan titik ZERO_X)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.032)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let x = ZERO_X % 160; x < WIDTH; x += 160) {
+        ctx.moveTo(x, 260);
+        ctx.lineTo(x, HEIGHT - 260);
+      }
+      for (let y = 320; y <= HEIGHT - 320; y += 160) {
+        ctx.moveTo(220, y);
+        ctx.lineTo(WIDTH - 220, y);
+      }
+      ctx.stroke();
+
+      // Marka Registrasi 4 Sudut Bingkai Editorial
+      const padX = 140;
+      const padY = 120;
+      const mark = 28;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
+      ctx.lineWidth = 2;
+      [
+        [padX, padY, 1, 1],
+        [WIDTH - padX, padY, -1, 1],
+        [padX, HEIGHT - padY, 1, -1],
+        [WIDTH - padX, HEIGHT - padY, -1, -1]
+      ].forEach(([x, y, dx, dy]) => {
+        ctx.beginPath();
+        ctx.moveTo(x, y + dy * mark);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x + dx * mark, y);
+        ctx.stroke();
+      });
+
+      ctx.restore();
+    }
+
+    // Lapisan 2: Batang Skala Utama (Main Scale Beam) & Rahang Tetap (Fixed Jaw)
+    function drawMainBeamAndFixedJaw() {
+      ctx.save();
+
+      // --- A. RAHANG TETAP (FIXED JAW) DI X = ZERO_X ---
+      // Rahang Bawah Tetap (Kiri dari ZERO_X)
+      ctx.beginPath();
+      ctx.moveTo(ZERO_X, BEAM_Y + BEAM_H);
+      ctx.lineTo(ZERO_X, JAW_BOTTOM_Y);
+      ctx.lineTo(ZERO_X - 42, JAW_BOTTOM_Y - 58);
+      ctx.lineTo(ZERO_X - 118, JAW_BOTTOM_Y - 190);
+      ctx.lineTo(ZERO_X - 118, BEAM_Y);
+      ctx.lineTo(ZERO_X - 64, UPPER_JAW_TOP_Y + 46);
+      ctx.lineTo(ZERO_X, UPPER_JAW_TOP_Y);
+      ctx.lineTo(ZERO_X, BEAM_Y);
+      ctx.closePath();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.045)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = 'miter';
+      ctx.stroke();
+
+      // Garis Referensi Datum 0.00 mm Vertikal Penuh (Putus-putus Halus)
+      ctx.save();
+      ctx.setLineDash([6, 10]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(ZERO_X, UPPER_JAW_TOP_Y - 90);
+      ctx.lineTo(ZERO_X, JAW_BOTTOM_Y + 120);
+      ctx.stroke();
+      ctx.restore();
+
+      // Label Datum 0.00
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.font = '600 18px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('DATUM 0.00', ZERO_X, UPPER_JAW_TOP_Y - 104);
+
+      // --- B. BATANG SKALA UTAMA (MAIN BEAM) ---
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+      ctx.fillRect(ZERO_X, BEAM_Y, BEAM_END_X - ZERO_X, BEAM_H);
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = 2.0;
+      ctx.strokeRect(ZERO_X, BEAM_Y, BEAM_END_X - ZERO_X, BEAM_H);
+
+      // Alur Rel Tengah Halus
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(ZERO_X, BEAM_Y + 34);
+      ctx.lineTo(BEAM_END_X, BEAM_Y + 34);
+      ctx.stroke();
+
+      // Ticks Milimeter pada Tepi Bawah Batang Utama (0 - 130 mm)
+      const scaleBaseY = BEAM_Y + BEAM_H;
+      for (let mm = 0; mm <= MAX_MM; mm++) {
+        const x = ZERO_X + mm * PX_PER_MM;
+        const isTen = mm % 10 === 0;
+        const isFive = mm % 5 === 0;
+
+        const tickH = isTen ? 42 : isFive ? 28 : 16;
+
+        ctx.beginPath();
+        ctx.moveTo(x, scaleBaseY);
+        ctx.lineTo(x, scaleBaseY - tickH);
+        ctx.strokeStyle = isTen
+          ? '#FFFFFF'
+          : isFive
+            ? 'rgba(255, 255, 255, 0.65)'
+            : 'rgba(255, 255, 255, 0.34)';
+        ctx.lineWidth = isTen ? 2.2 : isFive ? 1.8 : 1.4;
+        ctx.stroke();
+
+        // Angka Kelipatan 10 mm
+        if (isTen) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
+          ctx.font = '600 20px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(String(mm), x, scaleBaseY - 48);
+        }
+      }
+
+      // Label Satuan di Ujung Kanan Batang
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.font = '600 18px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('MM  //  0.05', BEAM_END_X - 20, BEAM_Y + 20);
+
+      ctx.restore();
+    }
+
+    // Lapisan 3: Rahang Geser (Sliding Jaw) & Skala Nonius (Vernier Carriage)
+    function drawSlidingVernierCarriage(currentMm, lockStrength) {
+      const slideX = ZERO_X + currentMm * PX_PER_MM;
+
+      // Skala Extended Vernier: 20 divisi membentang tepat 39 mm (akurasi 0.05 mm)
+      const vernierDivs = 20;
+      const vernierSpanMm = 39;
+      const vernierStepPx = (vernierSpanMm / vernierDivs) * PX_PER_MM; // 31.2px per divisi
+      const carriageW = vernierSpanMm * PX_PER_MM + 96;
+      const vernierTopY = BEAM_Y + BEAM_H;
+      const vernierH = 88;
+
+      ctx.save();
+
+      // --- A. GARIS PROYEKSI VERTIKAL RAHANG GESER ---
+      ctx.save();
+      ctx.setLineDash([6, 10]);
+      ctx.strokeStyle = `rgba(255, 255, 255, ${0.25 + lockStrength * 0.20})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(slideX, UPPER_JAW_TOP_Y - 90);
+      ctx.lineTo(slideX, JAW_BOTTOM_Y + 120);
+      ctx.stroke();
+      ctx.restore();
+
+      // --- B. RAHANG GESER (BAWAH & ATAS) ---
+      ctx.beginPath();
+      // Rahang bawah geser (menghadap ke kiri menuju ZERO_X)
+      ctx.moveTo(slideX, vernierTopY);
+      ctx.lineTo(slideX, JAW_BOTTOM_Y);
+      ctx.lineTo(slideX + 42, JAW_BOTTOM_Y - 58);
+      ctx.lineTo(slideX + 118, JAW_BOTTOM_Y - 190);
+      ctx.lineTo(slideX + 118, vernierTopY + vernierH);
+      ctx.lineTo(slideX + carriageW, vernierTopY + vernierH);
+      ctx.lineTo(slideX + carriageW, vernierTopY);
+      ctx.closePath();
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.065)';
+      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.4;
+      ctx.lineJoin = 'miter';
+      ctx.stroke();
+
+      // Rahang Atas Geser (Internal Measuring Jaw)
+      ctx.beginPath();
+      ctx.moveTo(slideX, BEAM_Y);
+      ctx.lineTo(slideX, UPPER_JAW_TOP_Y);
+      ctx.lineTo(slideX + 64, UPPER_JAW_TOP_Y + 46);
+      ctx.lineTo(slideX + 118, BEAM_Y);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.065)';
+      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+
+      // --- C. JENDELA SKALA NONIUS (VERNIER SCALE) ---
+      // Hitung indeks tick Vernier yang sejajar dengan skala utama (0..19)
+      const fracMm = currentMm - Math.floor(currentMm);
+      const alignedIdx = Math.round(fracMm * vernierDivs) % vernierDivs;
+
+      for (let i = 0; i <= vernierDivs; i++) {
+        const tx = slideX + i * vernierStepPx;
+        const isMajor = i % 2 === 0; // Setiap 0.10 mm
+        const isAligned = (i === alignedIdx) || (alignedIdx === 0 && i === vernierDivs);
+        const tickH = isMajor ? 34 : 20;
+
+        ctx.beginPath();
+        ctx.moveTo(tx, vernierTopY);
+        ctx.lineTo(tx, vernierTopY + tickH);
+
+        if (isAligned) {
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 3.0;
+        } else {
+          ctx.strokeStyle = isMajor ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.34)';
+          ctx.lineWidth = isMajor ? 1.8 : 1.4;
+        }
+        ctx.stroke();
+
+        // Garis sorotan halus di titik temu Vernier yang sejajar
+        if (isAligned && i < vernierDivs) {
+          ctx.save();
+          ctx.strokeStyle = `rgba(255, 255, 255, ${0.35 + lockStrength * 0.45})`;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(tx, vernierTopY - 26);
+          ctx.lineTo(tx, vernierTopY + tickH + 14);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Angka Vernier (0, 1, 2, ..., 10 mewakili 0.0 - 1.0 mm)
+        if (isMajor) {
+          ctx.fillStyle = isAligned ? '#FFFFFF' : 'rgba(255, 255, 255, 0.65)';
+          ctx.font = '600 17px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(String(i / 2), tx, vernierTopY + 42);
+        }
+      }
+
+      // Penunjuk Segitiga Indeks 0 pada Vernier
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.moveTo(slideX, vernierTopY + 2);
+      ctx.lineTo(slideX - 7, vernierTopY + 14);
+      ctx.lineTo(slideX + 7, vernierTopY + 14);
+      ctx.closePath();
+      ctx.fill();
+
+      // Sekrup Pengunci Atas (Locking Thumbscrew Geometris)
+      const screwX = slideX + carriageW - 54;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.lineWidth = 1.8;
+      ctx.fillRect(screwX - 18, BEAM_Y - 26, 36, 26);
+      ctx.strokeRect(screwX - 18, BEAM_Y - 26, 36, 26);
+
+      ctx.restore();
+    }
+
+    // Lapisan 4: Garis Dimensi Aktif, Reticle Tengah & Pill Pembacaan Presisi
+    function drawActiveDimensionSpan(currentMm, lockStrength, isLocked) {
+      const slideX = ZERO_X + currentMm * PX_PER_MM;
+      const spanW = slideX - ZERO_X;
+      const midX = (ZERO_X + slideX) / 2;
+      const dimY = 1190; // Garis dimensi utama tepat di tengah ruang antar rahang
+
+      ctx.save();
+
+      // Area sorotan sangat halus di antara kedua rahang (menandai zona pengukuran)
+      ctx.fillStyle = `rgba(255, 255, 255, ${0.018 + lockStrength * 0.015})`;
+      ctx.fillRect(ZERO_X, BEAM_Y + BEAM_H + 88, spanW, JAW_BOTTOM_Y - (BEAM_Y + BEAM_H + 88));
+
+      // Garis Dimensi Horizontal Utama
+      const pillW = 248;
+      const pillH = 66;
+      const showInside = spanW > pillW + 90;
+
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      if (showInside) {
+        ctx.moveTo(ZERO_X + 6, dimY);
+        ctx.lineTo(midX - pillW / 2 - 14, dimY);
+        ctx.moveTo(midX + pillW / 2 + 14, dimY);
+        ctx.lineTo(slideX - 6, dimY);
+      } else {
+        ctx.moveTo(ZERO_X + 6, dimY);
+        ctx.lineTo(slideX - 6, dimY);
+      }
+      ctx.stroke();
+
+      // Panah Presisi di Kedua Ujung Garis Dimensi
+      ctx.fillStyle = '#FFFFFF';
+      // Panah Kiri
+      ctx.beginPath();
+      ctx.moveTo(ZERO_X + 2, dimY);
+      ctx.lineTo(ZERO_X + 22, dimY - 7);
+      ctx.lineTo(ZERO_X + 22, dimY + 7);
+      ctx.closePath();
+      ctx.fill();
+      // Panah Kanan
+      ctx.beginPath();
+      ctx.moveTo(slideX - 2, dimY);
+      ctx.lineTo(slideX - 22, dimY - 7);
+      ctx.lineTo(slideX - 22, dimY + 7);
+      ctx.closePath();
+      ctx.fill();
+
+      // Crosshair Pusat Ruang Ukur
+      const centerMarkY = 1335;
+      ctx.strokeStyle = `rgba(255, 255, 255, ${0.28 + lockStrength * 0.35})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(midX - 18, centerMarkY);
+      ctx.lineTo(midX + 18, centerMarkY);
+      ctx.moveTo(midX, centerMarkY - 18);
+      ctx.lineTo(midX, centerMarkY + 18);
+      ctx.stroke();
+
+      // Kotak Pembacaan Digital Presisi (Centered Readout Pill)
+      const pillX = midX - pillW / 2;
+      const pillY = showInside ? dimY - pillH / 2 : dimY + 26;
+
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(pillX, pillY, pillW, pillH);
+
+      ctx.strokeStyle = isLocked ? '#FFFFFF' : 'rgba(255, 255, 255, 0.55)';
+      ctx.lineWidth = isLocked ? 2.4 : 1.8;
+      ctx.strokeRect(pillX, pillY, pillW, pillH);
+
+      // Braket Sudut Saat Terkunci (Calibration Lock Accent)
+      if (lockStrength > 0.05) {
+        const b = 10;
+        const pad = 7 + (1 - lockStrength) * 14;
+        ctx.strokeStyle = `rgba(255, 255, 255, ${lockStrength * 0.9})`;
+        ctx.lineWidth = 2.0;
+        [
+          [pillX - pad, pillY - pad, 1, 1],
+          [pillX + pillW + pad, pillY - pad, -1, 1],
+          [pillX - pad, pillY + pillH + pad, 1, -1],
+          [pillX + pillW + pad, pillY + pillH + pad, -1, -1]
+        ].forEach(([bx, by, dx, dy]) => {
+          ctx.beginPath();
+          ctx.moveTo(bx, by + dy * b);
+          ctx.lineTo(bx, by);
+          ctx.lineTo(bx + dx * b, by);
+          ctx.stroke();
+        });
+      }
+
+      // Teks Angka Pengukuran (XX.XX mm)
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 32px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${currentMm.toFixed(2)} mm`, midX, pillY + pillH / 2 + 1);
+
+      // Label Status Mikro di Bawah Pill
+      ctx.fillStyle = isLocked ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.42)';
+      ctx.font = '600 16px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(isLocked ? '■ CALIBRATION LOCKED' : '○ TRACKING SPAN', midX, pillY + pillH + 14);
+
+      ctx.restore();
+    }
+
+    // Lapisan 5: Sub-Instrumen Drum Mikrometer Optik (Putaran Sub-Milimeter 0.00 - 1.00 mm)
+    function drawOpticalMicrometerDial(currentMm, lockStrength) {
+      const fracMm = currentMm - Math.floor(currentMm); // 0.00 -> 1.00 mm
+      const rotRad = -fracMm * TWO_PI; // Berputar 360° setiap 1.00 mm penuh
+
+      ctx.save();
+
+      // Bingkai Panel Kotak Halus di Sisi Kanan
+      const boxSize = MICRO_R * 2 + 120;
+      const boxX = MICRO_CX - boxSize / 2;
+      const boxY = MICRO_CY - boxSize / 2;
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(boxX, boxY, boxSize, boxSize);
+
+      // Label Panel Atas
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.font = '600 17px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText('OPTICAL MICROMETER', boxX + 18, boxY + 16);
+
+      ctx.textAlign = 'right';
+      ctx.fillText('50 DIV / MM', boxX + boxSize - 18, boxY + 16);
+
+      // Cincin Statis Luar
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(MICRO_CX, MICRO_CY, MICRO_R, 0, TWO_PI);
+      ctx.stroke();
+
+      // Cincin Dalam Putus-putus
+      ctx.save();
+      ctx.setLineDash([4, 8]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(MICRO_CX, MICRO_CY, MICRO_R - 58, 0, TWO_PI);
+      ctx.stroke();
+      ctx.restore();
+
+      // --- SKALA BERPUTAR 50 DIVISI (0.02 mm per tick) ---
+      ctx.save();
+      ctx.translate(MICRO_CX, MICRO_CY);
+      ctx.rotate(rotRad);
+
+      for (let i = 0; i < 50; i++) {
+        const a = (i / 50) * TWO_PI - Math.PI / 2;
+        const isTen = i % 10 === 0;
+        const isFive = i % 5 === 0;
+
+        const rOut = MICRO_R;
+        const rIn = isTen ? MICRO_R - 28 : isFive ? MICRO_R - 18 : MICRO_R - 10;
+
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(a) * rIn, Math.sin(a) * rIn);
+        ctx.lineTo(Math.cos(a) * rOut, Math.sin(a) * rOut);
+        ctx.strokeStyle = isTen
+          ? '#FFFFFF'
+          : isFive
+            ? 'rgba(255, 255, 255, 0.65)'
+            : 'rgba(255, 255, 255, 0.28)';
+        ctx.lineWidth = isTen ? 2.2 : isFive ? 1.6 : 1.3;
+        ctx.stroke();
+
+        // Label Sub-Milimeter (00, 20, 40, 60, 80 -> mewakili .00 - .80 mm)
+        if (isTen) {
+          const rLbl = MICRO_R - 46;
+          ctx.save();
+          ctx.translate(Math.cos(a) * rLbl, Math.sin(a) * rLbl);
+          ctx.rotate(a + Math.PI / 2);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+          ctx.font = '600 17px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`.${String(i * 2).padStart(2, '0')}`, 0, 0);
+          ctx.restore();
+        }
+      }
+      ctx.restore();
+
+      // Penunjuk Fiducial Statis di Puncak Atas (Jam 12)
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.moveTo(MICRO_CX, MICRO_CY - MICRO_R - 4);
+      ctx.lineTo(MICRO_CX - 8, MICRO_CY - MICRO_R - 18);
+      ctx.lineTo(MICRO_CX + 8, MICRO_CY - MICRO_R - 18);
+      ctx.closePath();
+      ctx.fill();
+
+      // Garis Bidik Optik Pusat Dial
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(MICRO_CX - 90, MICRO_CY);
+      ctx.lineTo(MICRO_CX + 90, MICRO_CY);
+      ctx.moveTo(MICRO_CX, MICRO_CY - 90);
+      ctx.lineTo(MICRO_CX, MICRO_CY + 90);
+      ctx.stroke();
+
+      // Pembacaan Fraksi Sub-Milimeter di Pusat Dial
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(MICRO_CX - 76, MICRO_CY - 24, 152, 48);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 30px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`+${fracMm.toFixed(2)}`, MICRO_CX, MICRO_CY + 1);
+
+      // Nilai Konversi Inci di Bagian Bawah Panel Mikrometer
+      const inches = currentMm / 25.4;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.font = '500 18px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`IMPERIAL: ${inches.toFixed(4)} in`, MICRO_CX, boxY + boxSize - 16);
+
+      ctx.restore();
+    }
+
+    // Lapisan 6: Telemetri 4 Sudut Bergaya Swiss Editorial (Nonaktifkan via ?clean=1)
+    function drawTelemetryHUD(progress, currentMm, isLocked) {
+      if (!SHOW_HUD) return;
+
+      const marginX = 185;
+      const topY = 175;
+      const bottomY = HEIGHT - 155;
+
+      const wholeMm = Math.floor(currentMm);
+      const fracMm = currentMm - wholeMm;
+
+      ctx.save();
+
+      // --- KIRI ATAS: Judul & Spesifikasi Instrumen ---
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 36px "Helvetica Neue", "Inter", Arial, sans-serif';
+      ctx.fillText('VERNIER CALIPER // 0.05 MM', marginX, topY);
+
+      ctx.fillStyle = '#777777';
+      ctx.font = '500 22px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText('OPTICAL LINEAR METROLOGY  •  DIN 862 STANDARD', marginX, topY + 38);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(marginX, topY + 56, 84, 3);
+
+      // --- KANAN ATAS: Pembacaan Utama & Breakdown Skala ---
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#777777';
+      ctx.font = '500 20px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText('MEASURED APERTURE', WIDTH - marginX, topY - 8);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 38px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`${currentMm.toFixed(2).padStart(6, '0')} mm`, WIDTH - marginX, topY + 36);
+
+      ctx.fillStyle = '#888888';
+      ctx.font = '500 19px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`MAIN ${String(wholeMm).padStart(3, '0')} mm   +   VERNIER ${fracMm.toFixed(2)} mm`, WIDTH - marginX, topY + 70);
+
+      // --- KIRI BAWAH: Toleransi & Status Kalibrasi ---
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 22px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`STATUS: ${isLocked ? 'LOCKED ON TARGET' : 'SLEWING CARRIAGE'}   |   TOLERANCE ±0.02 MM`, marginX, bottomY - 28);
+
+      ctx.fillStyle = '#777777';
+      ctx.font = '500 20px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText('RANGE: 0.00 – 130.00 MM  •  TEMP REF: 20.0°C  •  EXTENDED VERNIER', marginX, bottomY + 8);
+
+      // --- KANAN BAWAH: Progress Siklus Kalibrasi ---
+      const pct = (progress * 100).toFixed(1).padStart(5, '0');
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 26px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`CYCLE ${pct}%`, WIDTH - marginX, bottomY - 22);
+
+      const barW = 420;
+      const barH = 6;
+      const barX = WIDTH - marginX - barW;
+      const barY = bottomY - 2;
+
+      ctx.fillStyle = '#222222';
+      ctx.fillRect(barX, barY, barW, barH);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(barX, barY, barW * progress, barH);
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 4. FUNGSI RENDER DETERMINISTIK & LOOP
+    // =========================================================================
+    function render(progress) {
+      // Latar Belakang Hitam Murni (#000000 - Luma Safe)
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+      const { currentMm, lockStrength, isLocked } = getMeasurementState(progress);
+
+      drawBackgroundGrid();
+      drawMainBeamAndFixedJaw();
+      drawActiveDimensionSpan(currentMm, lockStrength, isLocked);
+      drawSlidingVernierCarriage(currentMm, lockStrength);
+      drawOpticalMicrometerDial(currentMm, lockStrength);
+      drawTelemetryHUD(progress, currentMm, isLocked);
+    }
+
+    window.assetReady = true;
+
+    // Hook Global untuk Render Frame-by-Frame (Playwright / FFmpeg / Remotion)
+    window.renderFrame = function (frameIndex, totalFrames = TOTAL_FRAMES) {
+      const progress = (frameIndex % totalFrames) / totalFrames;
+      render(progress);
+    };
+
+    // Preview Real-Time 60 FPS di Browser
+    let startTime = null;
+    function animate(timestamp) {
+      if (!startTime) startTime = timestamp;
+      const elapsedSec = (timestamp - startTime) / 1000;
+      const progress = (elapsedSec % DURATION_SEC) / DURATION_SEC;
+
+      render(progress);
+      requestAnimationFrame(animate);
+    }
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

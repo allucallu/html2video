@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K 1-Bit Bayer Dither Dissolve Wipe — Thermal Dither Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Locked 4K Canvas Specification (3840x2160, Pure #000000 Luma/Screen Wipe)
+  // ---------------------------------------------------------------------------
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 8.0; // seconds (t=0,8 pure #000000; t=4.0 pure #F5F5F0)
+
+  // Locked Palette: 1-Bit Thermal Ticker & Dithered Ledger
+  const COL_BG      = '#000000'; // Pure Black
+  const COL_IVORY   = '#F5F5F0'; // Crisp Ivory (100% Luma Cut Cover)
+  const COL_CRIMSON = '#FF3B30'; // Signal Crimson (leading thermal print edge)
+
+  // Packed ABGR little-endian Uint32 colors
+  const U32_BLACK   = 0xFF000000;
+  const U32_IVORY   = 0xFFF0F5F5; // #F5F5F0
+  const U32_CRIMSON = 0xFF303BFF; // #FF3B30
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  const FONT_MONO = '"JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", monospace';
+
+  // Offscreen 1-Bit Bayer Bitmap (480 x 270 scaled up 8x -> razor-sharp 8x8px dots at 4K)
+  const PIX_SCALE = 8;
+  const BIT_W = W / PIX_SCALE; // 480
+  const BIT_H = H / PIX_SCALE; // 270
+
+  const bitCanvas = document.createElement('canvas');
+  bitCanvas.width = BIT_W;
+  bitCanvas.height = BIT_H;
+  const bitCtx = bitCanvas.getContext('2d', { alpha: false });
+  const imgData = bitCtx.createImageData(BIT_W, BIT_H);
+  const imgU32 = new Uint32Array(imgData.data.buffer);
+
+  // ---------------------------------------------------------------------------
+  // 8x8 Ordered Bayer Dithering Matrix (0..63)
+  // ---------------------------------------------------------------------------
+  const BAYER_8X8 = [
+    [ 0, 32,  8, 40,  2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44,  4, 36, 14, 46,  6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [ 3, 35, 11, 43,  1, 33,  9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47,  7, 39, 13, 45,  5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21]
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Asymmetric Mechanical Easing Curve (Zero Bounce)
+  // ---------------------------------------------------------------------------
+  function cubicBezier(x1, y1, x2, y2) {
+    return function (t) {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      let u = t;
+      for (let i = 0; i < 6; i++) {
+        const inv = 1 - u;
+        const bx = 3 * inv * inv * u * x1 + 3 * inv * u * u * x2 + u * u * u;
+        const dbx = 3 * inv * inv * x1 + 6 * inv * u * (x2 - x1) + 3 * u * u * (1 - x2);
+        if (Math.abs(dbx) < 1e-6) break;
+        u -= (bx - t) / dbx;
+        if (u < 0) u = 0;
+        if (u > 1) u = 1;
+      }
+      const inv = 1 - u;
+      return 3 * inv * inv * u * y1 + 3 * inv * u * u * y2 + u * u * u;
+    };
+  }
+
+  const easeWipeIn  = cubicBezier(0.70, 0.00, 0.22, 1.00);
+  const easeWipeOut = cubicBezier(0.76, 0.00, 0.24, 1.00);
+
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  // Precompute deterministic horizontal multi-band nozzle offsets (12 thermal bands across height)
+  const BAND_OFFSETS = new Float32Array(BIT_H);
+  const BAND_STAGGER_TABLE = [0.00, 0.032, -0.018, 0.044, -0.028, 0.016, 0.052, -0.022, 0.028, -0.036, 0.018, -0.012];
+  for (let y = 0; y < BIT_H; y++) {
+    const bandIdx = Math.min(11, Math.floor((y / BIT_H) * 12));
+    // Gentle diagonal tilt + discrete multi-nozzle thermal band stagger
+    const diagTilt = (y / BIT_H - 0.5) * 0.14;
+    BAND_OFFSETS[y] = diagTilt + BAND_STAGGER_TABLE[bandIdx];
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wipe Timeline (8.0s Seamless Loop)
+  // 0.00 - 0.40s: Pure #000000
+  // 0.40 - 3.70s: Enter Wipe (Bayer 8x8 sweeps Left -> Right to 100% #F5F5F0)
+  // 3.70 - 4.30s: Full 100% Solid #F5F5F0 Cut-Point Hold (ideal cut at t=4.0s)
+  // 4.30 - 7.60s: Exit Dissolve (Bayer 8x8 dissolves Left -> Right to 100% #000000)
+  // 7.60 - 8.00s: Pure #000000
+  // ---------------------------------------------------------------------------
+  const ENTER_START = 0.40;
+  const ENTER_END   = 3.70;
+  const EXIT_START  = 4.30;
+  const EXIT_END    = 7.60;
+
+  // Render 1-bit Bayer dissolve bitmap for either enter or exit wave
+  function renderDitherWave(frontPos, isEnter) {
+    // Transition feather width in normalized x (0..1) where Bayer dithering unfolds
+    const bandW = 0.34;
+    const crimsonRimW = 0.042;
+
+    for (let y = 0; y < BIT_H; y++) {
+      const bayerRow = BAYER_8X8[y & 7];
+      const rowOff = y * BIT_W;
+      const yShift = BAND_OFFSETS[y];
+
+      for (let x = 0; x < BIT_W; x++) {
+        const u = x / BIT_W;
+        // Signed distance from the wave front (positive = behind front, negative = ahead)
+        const dist = (frontPos - (u + yShift));
+        const rawCover = clamp01(dist / bandW);
+
+        // Quantize cover to 16 crisp 1-bit dither steps (Stepped animation feel)
+        const qCover = Math.floor(rawCover * 16) / 16;
+        const thresh = (bayerRow[x & 7] + 0.5) / 64;
+
+        // Narrow leading crimson thermal edge right at the active print front
+        const inCrimsonEdge = (dist > 0 && dist < crimsonRimW);
+
+        if (isEnter) {
+          if (rawCover >= 0.999) {
+            imgU32[rowOff + x] = U32_IVORY;
+          } else if (rawCover <= 0.001) {
+            imgU32[rowOff + x] = U32_BLACK;
+          } else if (inCrimsonEdge && (dist / crimsonRimW) > thresh) {
+            imgU32[rowOff + x] = U32_CRIMSON;
+          } else {
+            imgU32[rowOff + x] = (qCover > thresh) ? U32_IVORY : U32_BLACK;
+          }
+        } else {
+          // Exit wave dissolves #F5F5F0 back to #000000 left -> right
+          if (rawCover >= 0.999) {
+            imgU32[rowOff + x] = U32_BLACK;
+          } else if (rawCover <= 0.001) {
+            imgU32[rowOff + x] = U32_IVORY;
+          } else if (inCrimsonEdge && (1 - dist / crimsonRimW) > thresh) {
+            imgU32[rowOff + x] = U32_CRIMSON;
+          } else {
+            imgU32[rowOff + x] = ((1 - qCover) > thresh) ? U32_IVORY : U32_BLACK;
+          }
+        }
+      }
+    }
+
+    bitCtx.putImageData(imgData, 0, 0);
+  }
+
+  function drawLeadingScannerOverlay(frontPos, isEnter) {
+    // Crisp Signal Crimson vertical scanner line riding the wave front
+    const sx = Math.round(frontPos * W);
+    if (sx < -40 || sx > W + 40) return;
+
+    // Main vertical crimson hairline
+    ctx.strokeStyle = COL_CRIMSON;
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(sx, 0);
+    ctx.lineTo(sx, H);
+    ctx.stroke();
+
+    // 3 precision horizontal registration ticks along the scanner line
+    const tickYs = [220, H * 0.5, H - 220];
+    ctx.fillStyle = COL_CRIMSON;
+    for (let i = 0; i < tickYs.length; i++) {
+      ctx.fillRect(sx - 24, Math.round(tickYs[i] - 5), 48, 10);
+    }
+
+    // Floating 1-bit index tag riding next to the scanner line (vanishes cleanly off-edge)
+    const pct = Math.max(0, Math.min(100, Math.round(frontPos * 100)));
+    const tagW = 240;
+    const tagH = 56;
+    const tagX = isEnter ? (sx - tagW - 24) : (sx + 24);
+    const tagY = 148;
+
+    if (tagX > 40 && tagX + tagW < W - 40) {
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(tagX, tagY, tagW, tagH);
+      ctx.strokeStyle = COL_CRIMSON;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(tagX, tagY, tagW, tagH);
+
+      ctx.font = `700 26px ${FONT_MONO}`;
+      ctx.fillStyle = COL_CRIMSON;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`TDL-05 // ${String(pct).padStart(2, '0')}`, tagX + tagW * 0.5, tagY + tagH * 0.5 + 2);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+    // 1. Clean #000000 Buffer (Start & End)
+    if (t <= ENTER_START || t >= EXIT_END) {
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(0, 0, W, H);
+      return;
+    }
+
+    // 2. Full 100% Solid #F5F5F0 Cut-Point Hold (3.70s .. 4.30s -> cut at 4.0s)
+    if (t >= ENTER_END && t <= EXIT_START) {
+      ctx.fillStyle = COL_IVORY;
+      ctx.fillRect(0, 0, W, H);
+      return;
+    }
+
+    // 3. Active Enter or Exit 1-Bit Bayer 8x8 Dissolve Wave
+    if (t < ENTER_END) {
+      const p = easeWipeIn(clamp01((t - ENTER_START) / (ENTER_END - ENTER_START)));
+      // Sweep from -0.14 to +1.50 so entire diagonal + bandW fully clears to 100% ivory
+      const frontPos = -0.14 + p * 1.64;
+      renderDitherWave(frontPos, true);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitCanvas, 0, 0, W, H);
+      drawLeadingScannerOverlay(frontPos, true);
+    } else {
+      const p = easeWipeOut(clamp01((t - EXIT_START) / (EXIT_END - EXIT_START)));
+      const frontPos = -0.14 + p * 1.64;
+      renderDitherWave(frontPos, false);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitCanvas, 0, 0, W, H);
+      drawLeadingScannerOverlay(frontPos, false);
+    }
+  }
+
+  // Expose deterministic hooks for HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const params = new URLSearchParams(window.location.search);
+  const fixedT = params.get('t');
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (fixedT !== null && !Number.isNaN(parseFloat(fixedT))) {
+    render(parseFloat(fixedT));
+  } else if (reducedMotion) {
+    render(2.0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

@@ -1,0 +1,1115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Isometric Route & Waypoint Tracer — Cartography Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 10.0; // seconds (seamless deterministic loop)
+  const TAU = Math.PI * 2;
+
+  // Locked Palette (2.5D Isometric Dithered Survey Print)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_INK    = '#111111'; // Hitam Tinta
+  const COL_PAPER  = '#F5F2EB'; // Putih Kertas Gading
+  const COL_ACCENT = '#FF3B1D'; // Merah Sinyal (Vermilion)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  // Isometric Corridor Geometry: long rectangular slab u in [-U_MAX, U_MAX], v in [-V_MAX, V_MAX]
+  const U_MAX = 1.42;
+  const V_MAX = 0.72;
+  const CX = W * 0.5;
+  const CY = 1135;
+  const SCALE_X = 615;
+  const SCALE_Y = 307.5;
+  const SCALE_Z = 420;
+  const PLINTH_DEPTH = 78;
+
+  function isoProject(u, v, z) {
+    return {
+      x: CX + (u - v) * SCALE_X,
+      y: CY + (u + v) * SCALE_Y - z * SCALE_Z
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Easing Functions (Deterministic, Authoritative Curves)
+  // ---------------------------------------------------------------------------
+  function clamp01(x) {
+    return x < 0 ? 0 : (x > 1 ? 1 : x);
+  }
+
+  // Strong ease-out (snappy launch, deliberate settle)
+  function easeOutQuart(t) {
+    const u = 1 - clamp01(t);
+    return 1 - u * u * u * u;
+  }
+
+  // Asymmetric route-tracing easing (fast departure, smooth precision arrival)
+  function easeAsymmetric(t) {
+    const x = clamp01(t);
+    // Smooth blend of fast cubic start and quintic deceleration
+    const a = 1 - Math.pow(1 - x, 3.2);
+    const b = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    return a * 0.65 + b * 0.35;
+  }
+
+  // Pop-in with subtle controlled overshoot (origin-aware prism activation)
+  function easePopIn(t) {
+    const x = clamp01(t);
+    if (x === 0 || x === 1) return x;
+    const c1 = 1.45;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  }
+
+  function easeInOutCubic(t) {
+    const x = clamp01(t);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1-Bit Ordered Bayer Dithering Patterns (4x4 matrix, 4px crisp dots for 4K)
+  // ---------------------------------------------------------------------------
+  const BAYER_4X4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  const DITHER_THRESHOLDS = [2, 3, 5, 7, 9, 11, 13, 14, 15];
+  const ditherPatterns = DITHER_THRESHOLDS.map((thresh) => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_INK;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < thresh) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  });
+
+  const accentDitherPattern = (() => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_ACCENT;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < 7) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  })();
+
+  const plinthLeftPattern  = ditherPatterns[2];
+  const plinthRightPattern = ditherPatterns[5];
+
+  // ---------------------------------------------------------------------------
+  // 3 Topographic Obstacle Mounds along the Corridor (Subtle Ambient Breathing)
+  // ---------------------------------------------------------------------------
+  const MOUNDS = [
+    { u: -0.78, v: -0.22, baseAmp: 0.56, modAmp: 0.045, sx: 0.28, sy: 0.21, rot: 0.35, pOff: 0.0 },
+    { u:  0.04, v:  0.22, baseAmp: 0.64, modAmp: 0.050, sx: 0.30, sy: 0.22, rot: -0.40, pOff: TAU / 3 },
+    { u:  0.76, v: -0.20, baseAmp: 0.52, modAmp: 0.042, sx: 0.27, sy: 0.20, rot: 0.52, pOff: (TAU * 2) / 3 }
+  ];
+
+  const GRID_U = 76;
+  const GRID_V = 40;
+  const field = new Float32Array((GRID_U + 1) * (GRID_V + 1));
+
+  const NUM_LEVELS = 7;
+  const MIN_LVL = 0.085;
+  const MAX_LVL = 0.60;
+  const STEP_H = (MAX_LVL - MIN_LVL) / (NUM_LEVELS - 1);
+
+  function smoothCorridorWindow(u, v) {
+    const au = Math.max(0, 1 - Math.pow(Math.abs(u) / (U_MAX * 0.93), 6));
+    const av = Math.max(0, 1 - Math.pow(Math.abs(v) / (V_MAX * 0.90), 6));
+    return au * av;
+  }
+
+  function evalHeight(u, v, phase) {
+    const win = smoothCorridorWindow(u, v);
+    if (win <= 0.0001) return 0;
+    let h = 0;
+    for (let i = 0; i < MOUNDS.length; i++) {
+      const m = MOUNDS[i];
+      const du = u - m.u;
+      const dv = v - m.v;
+      const c = Math.cos(m.rot);
+      const s = Math.sin(m.rot);
+      const ru = du * c - dv * s;
+      const rv = du * s + dv * c;
+      const amp = m.baseAmp + m.modAmp * Math.sin(phase + m.pOff);
+      h += amp * Math.exp(-((ru * ru) / (2 * m.sx * m.sx) + (rv * rv) / (2 * m.sy * m.sy)));
+    }
+    return Math.max(0, h * win);
+  }
+
+  function evalGradient(u, v, phase) {
+    const eps = 0.015;
+    return {
+      dhdu: (evalHeight(u + eps, v, phase) - evalHeight(u - eps, v, phase)) / (2 * eps),
+      dhdv: (evalHeight(u, v + eps, phase) - evalHeight(u, v - eps, phase)) / (2 * eps)
+    };
+  }
+
+  function populateField(phase) {
+    const stride = GRID_U + 1;
+    for (let j = 0; j <= GRID_V; j++) {
+      const v = -V_MAX + (2 * V_MAX * j) / GRID_V;
+      const row = j * stride;
+      for (let i = 0; i <= GRID_U; i++) {
+        const u = -U_MAX + (2 * U_MAX * i) / GRID_U;
+        field[row + i] = evalHeight(u, v, phase);
+      }
+    }
+  }
+
+  function snapSurfaceZ(h) {
+    if (h < MIN_LVL) return 0;
+    const k = Math.min(NUM_LEVELS - 1, Math.floor((h - MIN_LVL) / STEP_H));
+    return MIN_LVL + k * STEP_H;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Marching Squares Contour Extractor
+  // ---------------------------------------------------------------------------
+  const MS_TABLE = {
+    0: [], 1: [[3, 0]], 2: [[0, 1]], 3: [[3, 1]],
+    4: [[1, 2]], 5: [[3, 2], [1, 0]], 6: [[0, 2]], 7: [[3, 2]],
+    8: [[2, 3]], 9: [[2, 0]], 10: [[0, 3], [2, 1]], 11: [[2, 1]],
+    12: [[1, 3]], 13: [[1, 0]], 14: [[0, 3]], 15: []
+  };
+
+  function extractContourLoops(level) {
+    const segments = [];
+    const stepU = (2 * U_MAX) / GRID_U;
+    const stepV = (2 * V_MAX) / GRID_V;
+    const stride = GRID_U + 1;
+
+    for (let j = 0; j < GRID_V; j++) {
+      const v0 = -V_MAX + j * stepV;
+      const v1 = v0 + stepV;
+      const r0 = j * stride;
+      const r1 = (j + 1) * stride;
+
+      for (let i = 0; i < GRID_U; i++) {
+        const h0 = field[r0 + i];
+        const h1 = field[r0 + i + 1];
+        const h2 = field[r1 + i + 1];
+        const h3 = field[r1 + i];
+
+        let idx = 0;
+        if (h0 >= level) idx |= 1;
+        if (h1 >= level) idx |= 2;
+        if (h2 >= level) idx |= 4;
+        if (h3 >= level) idx |= 8;
+
+        if (idx === 0 || idx === 15) continue;
+
+        const u0 = -U_MAX + i * stepU;
+        const u1 = u0 + stepU;
+
+        let pairs = MS_TABLE[idx];
+        if (idx === 5 || idx === 10) {
+          const avg = 0.25 * (h0 + h1 + h2 + h3);
+          if (idx === 5) {
+            pairs = (avg >= level) ? [[3, 2], [1, 0]] : [[3, 0], [1, 2]];
+          } else {
+            pairs = (avg >= level) ? [[0, 3], [2, 1]] : [[0, 1], [2, 3]];
+          }
+        }
+
+        const edgePoint = (e) => {
+          let t;
+          if (e === 0) {
+            t = (level - h0) / (h1 - h0 || 1e-9);
+            return { u: u0 + t * stepU, v: v0, key: `H_${i}_${j}` };
+          } else if (e === 1) {
+            t = (level - h1) / (h2 - h1 || 1e-9);
+            return { u: u1, v: v0 + t * stepV, key: `V_${i + 1}_${j}` };
+          } else if (e === 2) {
+            t = (level - h3) / (h2 - h3 || 1e-9);
+            return { u: u0 + t * stepU, v: v1, key: `H_${i}_${j + 1}` };
+          } else {
+            t = (level - h0) / (h3 - h0 || 1e-9);
+            return { u: u0, v: v0 + t * stepV, key: `V_${i}_${j}` };
+          }
+        };
+
+        for (let p = 0; p < pairs.length; p++) {
+          segments.push({ a: edgePoint(pairs[p][0]), b: edgePoint(pairs[p][1]) });
+        }
+      }
+    }
+
+    const nextMap = new Map();
+    for (let i = 0; i < segments.length; i++) {
+      if (!nextMap.has(segments[i].a.key)) nextMap.set(segments[i].a.key, segments[i]);
+    }
+
+    const visited = new Set();
+    const loops = [];
+    for (let i = 0; i < segments.length; i++) {
+      const startSeg = segments[i];
+      if (visited.has(startSeg.a.key)) continue;
+      const loop = [];
+      let curr = startSeg;
+      let safety = 0;
+      while (curr && !visited.has(curr.a.key) && safety < 4000) {
+        visited.add(curr.a.key);
+        loop.push({ u: curr.a.u, v: curr.a.v });
+        curr = nextMap.get(curr.b.key);
+        safety++;
+      }
+      if (loop.length >= 6) {
+        const smoothed = new Array(loop.length);
+        for (let k = 0; k < loop.length; k++) {
+          const prev = loop[(k - 1 + loop.length) % loop.length];
+          const cur  = loop[k];
+          const next = loop[(k + 1) % loop.length];
+          smoothed[k] = {
+            u: cur.u * 0.56 + (prev.u + next.u) * 0.22,
+            v: cur.v * 0.56 + (prev.v + next.v) * 0.22
+          };
+        }
+        loops.push(smoothed);
+      }
+    }
+    return loops;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4 Waypoints & Smooth Cubic Spline Route Weaving Around Terrain Mounds
+  // ---------------------------------------------------------------------------
+  const WAYPOINTS = [
+    { id: '01', coord: '46.24°N', u: -1.16, v:  0.22, arriveT: 0.05, exitT: 7.20, cardSide: -1 },
+    { id: '02', coord: '46.58°N', u: -0.34, v: -0.30, arriveT: 1.85, exitT: 7.75, cardSide: -1 },
+    { id: '03', coord: '46.91°N', u:  0.38, v: -0.32, arriveT: 3.60, exitT: 8.30, cardSide: -1 },
+    { id: '04', coord: '47.35°N', u:  1.15, v:  0.20, arriveT: 5.35, exitT: 8.85, cardSide:  1 }
+  ];
+
+  // Control knots for 3 smooth cubic Bezier segments navigating through saddles
+  const ROUTE_SEGMENTS = [
+    {
+      p0: { u: -1.16, v:  0.22 },
+      c1: { u: -0.82, v:  0.34 },
+      c2: { u: -0.60, v: -0.18 },
+      p1: { u: -0.34, v: -0.30 },
+      tStart: 0.25, tEnd: 1.85
+    },
+    {
+      p0: { u: -0.34, v: -0.30 },
+      c1: { u: -0.10, v: -0.40 },
+      c2: { u:  0.14, v: -0.44 },
+      p1: { u:  0.38, v: -0.32 },
+      tStart: 2.00, tEnd: 3.60
+    },
+    {
+      p0: { u:  0.38, v: -0.32 },
+      c1: { u:  0.64, v: -0.16 },
+      c2: { u:  0.80, v:  0.36 },
+      p1: { u:  1.15, v:  0.20 },
+      tStart: 3.75, tEnd: 5.35
+    }
+  ];
+
+  function evalCubicBezier(seg, s) {
+    const mt = 1 - s;
+    const mt2 = mt * mt;
+    const s2 = s * s;
+    return {
+      u: mt2 * mt * seg.p0.u + 3 * mt2 * s * seg.c1.u + 3 * mt * s2 * seg.c2.u + s2 * s * seg.p1.u,
+      v: mt2 * mt * seg.p0.v + 3 * mt2 * s * seg.c1.v + 3 * mt * s2 * seg.c2.v + s2 * s * seg.p1.v
+    };
+  }
+
+  // Pre-sample route into 180 uniform-parameter points for ultra-crisp line drawing
+  const SAMPLES_PER_SEG = 60;
+  const TOTAL_SAMPLES = ROUTE_SEGMENTS.length * SAMPLES_PER_SEG;
+  const routeUV = [];
+  for (let si = 0; si < ROUTE_SEGMENTS.length; si++) {
+    const seg = ROUTE_SEGMENTS[si];
+    const startK = si === 0 ? 0 : 1;
+    for (let k = startK; k <= SAMPLES_PER_SEG; k++) {
+      routeUV.push(evalCubicBezier(seg, k / SAMPLES_PER_SEG));
+    }
+  }
+
+  // Compute route head progress [0..1] and tail progress [0..1] for time t
+  function getRouteProgress(t) {
+    // Head advances segment-by-segment with asymmetric easing (0.25s .. 5.35s)
+    let head = 0;
+    if (t >= 5.35) {
+      head = 1;
+    } else if (t > 0.25) {
+      for (let si = 0; si < ROUTE_SEGMENTS.length; si++) {
+        const seg = ROUTE_SEGMENTS[si];
+        if (t >= seg.tEnd) {
+          head = (si + 1) / 3;
+        } else if (t > seg.tStart) {
+          const local = (t - seg.tStart) / (seg.tEnd - seg.tStart);
+          head = (si + easeAsymmetric(local)) / 3;
+          break;
+        } else {
+          break;
+        }
+      }
+    }
+
+    // Tail catches up cleanly during Reverse Exit (7.25s .. 9.35s)
+    let tail = 0;
+    if (t >= 9.35) {
+      tail = 1;
+    } else if (t > 7.25) {
+      tail = easeInOutCubic((t - 7.25) / (9.35 - 7.25));
+    }
+
+    return { head, tail };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw Corridor Plinth & Survey Grid
+  // ---------------------------------------------------------------------------
+  function drawCorridorPlinth() {
+    const pTop   = isoProject(-U_MAX, -V_MAX, 0);
+    const pRight = isoProject( U_MAX, -V_MAX, 0);
+    const pBot   = isoProject( U_MAX,  V_MAX, 0);
+    const pLeft  = isoProject(-U_MAX,  V_MAX, 0);
+
+    // Left-front plinth wall (v = V_MAX, u = -U_MAX..U_MAX)
+    ctx.beginPath();
+    ctx.moveTo(pLeft.x, pLeft.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pBot.x, pBot.y + PLINTH_DEPTH);
+    ctx.lineTo(pLeft.x, pLeft.y + PLINTH_DEPTH);
+    ctx.closePath();
+    ctx.fillStyle = plinthLeftPattern;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Right-front plinth wall (u = U_MAX, v = -V_MAX..V_MAX)
+    ctx.beginPath();
+    ctx.moveTo(pBot.x, pBot.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pRight.x, pRight.y + PLINTH_DEPTH);
+    ctx.lineTo(pBot.x, pBot.y + PLINTH_DEPTH);
+    ctx.closePath();
+    ctx.fillStyle = plinthRightPattern;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Stratum groove
+    const grooveY = PLINTH_DEPTH * 0.52;
+    ctx.beginPath();
+    ctx.moveTo(pLeft.x, pLeft.y + grooveY);
+    ctx.lineTo(pBot.x, pBot.y + grooveY);
+    ctx.lineTo(pRight.x, pRight.y + grooveY);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Top paper slab
+    ctx.beginPath();
+    ctx.moveTo(pTop.x, pTop.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pLeft.x, pLeft.y);
+    ctx.closePath();
+    ctx.fillStyle = COL_PAPER;
+    ctx.fill();
+
+    // Isometric survey grid (12 x 6 subdivisions)
+    const DIV_U = 12;
+    const DIV_V = 6;
+    ctx.save();
+    ctx.clip();
+    ctx.strokeStyle = COL_INK;
+
+    for (let k = 1; k < DIV_U; k++) {
+      const u = -U_MAX + (2 * U_MAX * k) / DIV_U;
+      const isMajor = (k % 3 === 0);
+      const a = isoProject(u, -V_MAX, 0);
+      const b = isoProject(u,  V_MAX, 0);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.lineWidth = isMajor ? 2.0 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.42 : 0.17;
+      ctx.stroke();
+    }
+    for (let k = 1; k < DIV_V; k++) {
+      const v = -V_MAX + (2 * V_MAX * k) / DIV_V;
+      const isMajor = (k % 2 === 0);
+      const a = isoProject(-U_MAX, v, 0);
+      const b = isoProject( U_MAX, v, 0);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.lineWidth = isMajor ? 2.0 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.42 : 0.17;
+      ctx.stroke();
+    }
+
+    // Survey '+' crosshairs
+    ctx.globalAlpha = 0.8;
+    ctx.lineWidth = 2.2;
+    for (let ku = 3; ku < DIV_U; ku += 3) {
+      for (let kv = 2; kv < DIV_V; kv += 2) {
+        const u = -U_MAX + (2 * U_MAX * ku) / DIV_U;
+        const v = -V_MAX + (2 * V_MAX * kv) / DIV_V;
+        const pt = isoProject(u, v, 0);
+        ctx.beginPath();
+        ctx.moveTo(pt.x - 10, pt.y);
+        ctx.lineTo(pt.x + 10, pt.y);
+        ctx.moveTo(pt.x, pt.y - 5);
+        ctx.lineTo(pt.x, pt.y + 5);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // Crisp outer border
+    ctx.beginPath();
+    ctx.moveTo(pTop.x, pTop.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pLeft.x, pLeft.y);
+    ctx.closePath();
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Axis ticks along left-front plinth edge
+    ctx.font = '700 24px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const SEC_LABELS = ['S1', 'S2', 'S3', 'S4'];
+    for (let k = 0; k <= DIV_U; k++) {
+      const u = -U_MAX + (2 * U_MAX * k) / DIV_U;
+      const pt = isoProject(u, V_MAX, 0);
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(pt.x, pt.y + (k % 3 === 0 ? 22 : 12));
+      ctx.lineWidth = k % 3 === 0 ? 3 : 2;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      if (k < DIV_U && k % 3 === 0) {
+        const um = -U_MAX + (2 * U_MAX * (k + 1.5)) / DIV_U;
+        const pm = isoProject(um, V_MAX, 0);
+        drawOpaquePill(pm.x - 36, pm.y + PLINTH_DEPTH + 34, SEC_LABELS[k / 3]);
+      }
+    }
+  }
+
+  function drawOpaquePill(x, y, text) {
+    const w = 62;
+    const h = 36;
+    const rx = Math.round(x - w * 0.5);
+    const ry = Math.round(y - h * 0.5);
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(rx, ry, w, h);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(rx, ry, w, h);
+    ctx.fillStyle = COL_INK;
+    ctx.fillText(text, Math.round(x), Math.round(y + 1));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw 3 Dithered Topographic Obstacle Mounds
+  // ---------------------------------------------------------------------------
+  function drawObstacleMounds(phase) {
+    for (let k = 0; k < NUM_LEVELS; k++) {
+      const level = MIN_LVL + k * STEP_H;
+      const zTop = level;
+      const zBot = k === 0 ? 0 : (MIN_LVL + (k - 1) * STEP_H);
+      const wallDropPx = Math.max(8, (zTop - zBot) * SCALE_Z);
+
+      const loops = extractContourLoops(level);
+      if (loops.length === 0) continue;
+
+      const projLoops = loops.map((loop) =>
+        loop.map((pt) => isoProject(pt.u, pt.v, zTop))
+      );
+
+      const wallQuads = [];
+      for (let li = 0; li < loops.length; li++) {
+        const loopUV = loops[li];
+        const loopXY = projLoops[li];
+        const len = loopXY.length;
+
+        for (let i = 0; i < len; i++) {
+          const iNext = (i + 1) % len;
+          const p0 = loopXY[i];
+          const p1 = loopXY[iNext];
+          if (Math.hypot(p1.x - p0.x, p1.y - p0.y) < 0.5) continue;
+
+          const midU = 0.5 * (loopUV[i].u + loopUV[iNext].u);
+          const midV = 0.5 * (loopUV[i].v + loopUV[iNext].v);
+          const grad = evalGradient(midU, midV, phase);
+          const outU = -grad.dhdu;
+          const outV = -grad.dhdv;
+          const nx = (outU - outV) * SCALE_X;
+          const ny = (outU + outV) * SCALE_Y;
+          if (ny <= 0) continue;
+
+          const nLen = Math.hypot(nx, ny) || 1;
+          const dotLight = (nx / nLen) * (-0.78) + (ny / nLen) * (-0.62);
+          let shadeNorm = (1 - (dotLight * 0.5 + 0.5));
+          shadeNorm = Math.min(1, Math.max(0, shadeNorm * 0.85 + (1 - k / NUM_LEVELS) * 0.18));
+          const dIdx = Math.max(1, Math.min(6, Math.round(shadeNorm * 5) + 1));
+
+          wallQuads.push({
+            x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y,
+            midY: 0.5 * (p0.y + p1.y), dIdx
+          });
+        }
+      }
+
+      wallQuads.sort((a, b) => a.midY - b.midY);
+
+      for (let q = 0; q < wallQuads.length; q++) {
+        const wq = wallQuads[q];
+        ctx.beginPath();
+        ctx.moveTo(wq.x0, wq.y0);
+        ctx.lineTo(wq.x1, wq.y1);
+        ctx.lineTo(wq.x1, wq.y1 + wallDropPx + 1.5);
+        ctx.lineTo(wq.x0, wq.y0 + wallDropPx + 1.5);
+        ctx.closePath();
+        ctx.fillStyle = ditherPatterns[wq.dIdx];
+        ctx.fill();
+      }
+
+      ctx.beginPath();
+      for (let q = 0; q < wallQuads.length; q++) {
+        const wq = wallQuads[q];
+        ctx.moveTo(wq.x0, wq.y0 + wallDropPx);
+        ctx.lineTo(wq.x1, wq.y1 + wallDropPx);
+      }
+      ctx.lineWidth = (k % 2 === 0) ? 2.4 : 1.6;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      ctx.beginPath();
+      for (let li = 0; li < projLoops.length; li++) {
+        const pts = projLoops[li];
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.closePath();
+      }
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill('evenodd');
+      ctx.lineWidth = (k % 2 === 0) ? 3.2 : 2.1;
+      ctx.strokeStyle = COL_INK;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw Animated Vermilion Route (Elevated Path + Ground Shadow Projection)
+  // ---------------------------------------------------------------------------
+  function drawRoute(t, phase) {
+    const { head, tail } = getRouteProgress(t);
+    if (head <= tail + 0.0005) return;
+
+    const maxIdx = routeUV.length - 1;
+    const fStart = tail * maxIdx;
+    const fEnd   = head * maxIdx;
+    const iStart = Math.floor(fStart);
+    const iEnd   = Math.min(maxIdx, Math.ceil(fEnd));
+
+    const samplePoint = (fIdx) => {
+      const i0 = Math.floor(fIdx);
+      const i1 = Math.min(maxIdx, i0 + 1);
+      const frac = fIdx - i0;
+      const u = routeUV[i0].u + (routeUV[i1].u - routeUV[i0].u) * frac;
+      const v = routeUV[i0].v + (routeUV[i1].v - routeUV[i0].v) * frac;
+      const rawH = evalHeight(u, v, phase);
+      const surfZ = snapSurfaceZ(rawH);
+      const hoverZ = Math.max(rawH, surfZ) + 0.15; // Smooth continuous floating trajectory above stepped terraces
+      return {
+        ground: isoProject(u, v, surfZ),
+        elev:   isoProject(u, v, hoverZ)
+      };
+    };
+
+    const pts = [];
+    pts.push(samplePoint(fStart));
+    for (let i = iStart + 1; i < iEnd; i++) {
+      pts.push(samplePoint(i));
+    }
+    pts.push(samplePoint(fEnd));
+
+    if (pts.length < 2) return;
+
+    // 1. Dashed ground-projection shadow line directly on terrain surface
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].ground.x, pts[0].ground.y);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].ground.x, pts[i].ground.y);
+    }
+    ctx.setLineDash([12, 10]);
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+    ctx.restore();
+
+    // 2. Subtle vertical elevation support posts every ~20 samples
+    ctx.beginPath();
+    for (let i = Math.ceil(fStart / 18) * 18; i < fEnd; i += 18) {
+      if (i <= fStart + 2 || i >= fEnd - 2) continue;
+      const sp = samplePoint(i);
+      ctx.moveTo(sp.ground.x, sp.ground.y);
+      ctx.lineTo(sp.elev.x, sp.elev.y);
+    }
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // 3. Bold Signal Vermilion Route Line with crisp Ink Casing
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Outer ink casing for graphic contrast over paper ivory
+    ctx.beginPath();
+    ctx.moveTo(pts[0].elev.x, pts[0].elev.y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].elev.x, pts[i].elev.y);
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Inner Vermilion core
+    ctx.beginPath();
+    ctx.moveTo(pts[0].elev.x, pts[0].elev.y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].elev.x, pts[i].elev.y);
+    ctx.lineWidth = 8.5;
+    ctx.strokeStyle = COL_ACCENT;
+    ctx.stroke();
+
+    // Subtle directional paper pulse ticks during Hold phase (5.35s .. 7.4s)
+    if (t >= 5.35 && t <= 7.5) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0].elev.x, pts[0].elev.y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].elev.x, pts[i].elev.y);
+      ctx.setLineDash([10, 44]);
+      ctx.lineDashOffset = -(t - 5.35) * 180;
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = COL_PAPER;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 4. Active Tracer Head Cursor (while tracing forward)
+    if (head > 0.005 && head < 0.998 && tail === 0) {
+      const tip = pts[pts.length - 1];
+      // Drop line to ground
+      ctx.beginPath();
+      ctx.moveTo(tip.ground.x, tip.ground.y);
+      ctx.lineTo(tip.elev.x, tip.elev.y);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = COL_ACCENT;
+      ctx.stroke();
+
+      // Ground crosshair diamond
+      ctx.beginPath();
+      ctx.moveTo(tip.ground.x, tip.ground.y - 10);
+      ctx.lineTo(tip.ground.x + 20, tip.ground.y);
+      ctx.lineTo(tip.ground.x, tip.ground.y + 10);
+      ctx.lineTo(tip.ground.x - 20, tip.ground.y);
+      ctx.closePath();
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Elevated head beacon
+      ctx.beginPath();
+      ctx.arc(tip.elev.x, tip.elev.y, 12, 0, TAU);
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(tip.elev.x, tip.elev.y, 5, 0, TAU);
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fill();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw 4 Isometric Waypoint Prisms (Pop-In, Ripple, Coordinate Card Reveal)
+  // ---------------------------------------------------------------------------
+  function drawIsometricPrism(cx, cy, r, h, accentCap) {
+    // 2.5D diamond prism growing upward from base (cx, cy)
+    const rx = r;
+    const ry = r * 0.5;
+
+    // Left-front face
+    ctx.beginPath();
+    ctx.moveTo(cx - rx, cy - h);
+    ctx.lineTo(cx, cy + ry - h);
+    ctx.lineTo(cx, cy + ry);
+    ctx.lineTo(cx - rx, cy);
+    ctx.closePath();
+    ctx.fillStyle = ditherPatterns[2];
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Right-front face
+    ctx.beginPath();
+    ctx.moveTo(cx, cy + ry - h);
+    ctx.lineTo(cx + rx, cy - h);
+    ctx.lineTo(cx + rx, cy);
+    ctx.lineTo(cx, cy + ry);
+    ctx.closePath();
+    ctx.fillStyle = ditherPatterns[5];
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Top diamond cap
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - ry - h);
+    ctx.lineTo(cx + rx, cy - h);
+    ctx.lineTo(cx, cy + ry - h);
+    ctx.lineTo(cx - rx, cy - h);
+    ctx.closePath();
+    ctx.fillStyle = accentCap ? COL_ACCENT : COL_PAPER;
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+  }
+
+  function drawWaypoints(t, phase) {
+    // Sort back-to-front by screen Y
+    const items = WAYPOINTS.map((wp, idx) => {
+      const surfZ = snapSurfaceZ(evalHeight(wp.u, wp.v, phase));
+      const base = isoProject(wp.u, wp.v, surfZ);
+      return { wp, idx, base };
+    }).sort((a, b) => a.base.y - b.base.y);
+
+    for (let i = 0; i < items.length; i++) {
+      const { wp, idx, base } = items[i];
+
+      // Always show subtle inactive survey socket on the slab so spatial anchors stay grounded
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y - 14);
+      ctx.lineTo(base.x + 28, base.y);
+      ctx.lineTo(base.x, base.y + 14);
+      ctx.lineTo(base.x - 28, base.y);
+      ctx.closePath();
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Compute activation scale (Pop in on arriveT, Ease-out shrink on exitT)
+      let active = 0;
+      if (t >= wp.arriveT && t < wp.exitT) {
+        active = easePopIn((t - wp.arriveT) / 0.42);
+      } else if (t >= wp.exitT && t < wp.exitT + 0.42) {
+        active = 1 - easeOutQuart((t - wp.exitT) / 0.42);
+      }
+
+      if (active <= 0.01) continue;
+
+      // 1. Isometric Diamond Ripple expanding from base on arrival (and double pulse on WP-04 during hold)
+      const rippleAge = t - wp.arriveT;
+      if (rippleAge >= 0 && rippleAge < 0.95) {
+        const rp = easeOutQuart(rippleAge / 0.95);
+        const rad = 28 + rp * 76;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(base.x, base.y - rad * 0.5);
+        ctx.lineTo(base.x + rad, base.y);
+        ctx.lineTo(base.x, base.y + rad * 0.5);
+        ctx.lineTo(base.x - rad, base.y);
+        ctx.closePath();
+        ctx.lineWidth = Math.max(1.5, 4.5 * (1 - rp));
+        ctx.strokeStyle = COL_ACCENT;
+        ctx.stroke();
+        ctx.restore();
+      }
+      // Extra destination pulse on WP-04 during Hold phase
+      if (idx === 3 && t >= 6.1 && t < 7.05) {
+        const rp = easeOutQuart((t - 6.1) / 0.95);
+        const rad = 28 + rp * 84;
+        ctx.beginPath();
+        ctx.moveTo(base.x, base.y - rad * 0.5);
+        ctx.lineTo(base.x + rad, base.y);
+        ctx.lineTo(base.x, base.y + rad * 0.5);
+        ctx.lineTo(base.x - rad, base.y);
+        ctx.closePath();
+        ctx.lineWidth = Math.max(1.5, 4.5 * (1 - rp));
+        ctx.strokeStyle = COL_ACCENT;
+        ctx.stroke();
+      }
+
+      // 2. Origin-Aware Isometric Waypoint Prism growing upward from base
+      const prismH = Math.max(4, 64 * active);
+      const prismR = 24 * Math.min(1.06, 0.72 + 0.28 * active);
+      drawIsometricPrism(base.x, base.y, prismR, prismH, true);
+
+      // 3. Coordinate Card Reveal above Prism
+      let cardProg = 0;
+      if (t >= wp.arriveT + 0.08 && t < wp.exitT) {
+        cardProg = easeOutQuart((t - (wp.arriveT + 0.08)) / 0.36);
+      } else if (t >= wp.exitT && t < wp.exitT + 0.32) {
+        cardProg = 1 - easeOutQuart((t - wp.exitT) / 0.32);
+      }
+
+      if (cardProg > 0.02) {
+        const stemTopY = base.y - prismH - 92 * cardProg;
+        // Thin architectural stem
+        ctx.beginPath();
+        ctx.moveTo(base.x, base.y - prismH - 12);
+        ctx.lineTo(base.x, stemTopY + 26);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = COL_INK;
+        ctx.stroke();
+
+        // Card clipped reveal from bottom-to-top
+        const cardW = 224;
+        const cardH = 54;
+        const cxCard = Math.round(base.x - cardW * 0.5);
+        const cyCard = Math.round(stemTopY - cardH * 0.5);
+
+        ctx.save();
+        const revH = Math.ceil((cardH + 14) * cardProg);
+        ctx.beginPath();
+        ctx.rect(cxCard - 4, cyCard + cardH + 10 - revH, cardW + 18, revH);
+        ctx.clip();
+
+        // Hard solid ink shadow (clean Chroma Key)
+        ctx.fillStyle = COL_INK;
+        ctx.fillRect(cxCard + 7, cyCard + 7, cardW, cardH);
+
+        // Paper card
+        ctx.fillStyle = COL_PAPER;
+        ctx.fillRect(cxCard, cyCard, cardW, cardH);
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = COL_INK;
+        ctx.strokeRect(cxCard, cyCard, cardW, cardH);
+
+        // Left index badge (#FF3B1D)
+        const badgeW = 54;
+        ctx.fillStyle = COL_ACCENT;
+        ctx.fillRect(cxCard + 3.5, cyCard + 3.5, badgeW - 3.5, cardH - 7);
+        ctx.beginPath();
+        ctx.moveTo(cxCard + badgeW, cyCard);
+        ctx.lineTo(cxCard + badgeW, cyCard + cardH);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = COL_INK;
+        ctx.stroke();
+
+        ctx.font = '700 24px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = COL_PAPER;
+        ctx.fillText(wp.id, cxCard + badgeW * 0.5 + 1, cyCard + cardH * 0.5 + 1);
+
+        // Coordinate readout
+        ctx.fillStyle = COL_INK;
+        ctx.fillText(wp.coord, cxCard + badgeW + (cardW - badgeW) * 0.5, cyCard + cardH * 0.5 + 1);
+        ctx.restore();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Route Distance & Progress Plaque (Bottom-Left Safe Margin, Series Cohesive)
+  // ---------------------------------------------------------------------------
+  function drawTelemetryPlaque(t) {
+    const { head, tail } = getRouteProgress(t);
+    const activeFrac = Math.max(0, head - tail);
+    // Quantized distance ticker (0.0 .. 148.5 KM)
+    const distKm = (Math.round(head * 297) * 0.5).toFixed(1).padStart(5, '0');
+    const displayKm = (tail > 0.98) ? '000.0' : (tail > 0 ? (Math.round(activeFrac * 297) * 0.5).toFixed(1).padStart(5, '0') : distKm);
+
+    const lx = 260;
+    const ly = 1805;
+    const pw = 360;
+    const ph = 104;
+
+    // Hard ink offset shadow
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(lx + 7, ly + 7, pw, ph);
+
+    // Opaque paper frame
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(lx, ly, pw, ph);
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(lx, ly, pw, ph);
+
+    // Top readout row
+    ctx.font = '700 24px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = COL_INK;
+    ctx.fillText('ROUTE 01–04', lx + 20, ly + 31);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = COL_ACCENT;
+    ctx.fillText(`${displayKm} KM`, lx + pw - 20, ly + 31);
+
+    // Segmented 1-bit route progress bar
+    const bx = lx + 20;
+    const by = ly + 58;
+    const bw = pw - 40;
+    const bh = 24;
+
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(bx, by, bw, bh);
+
+    // Active bar slice (head .. tail)
+    const xTail = bx + tail * bw;
+    const xHead = bx + head * bw;
+    if (xHead > xTail + 1) {
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fillRect(xTail, by, xHead - xTail, bh);
+    }
+
+    // 4 waypoint divider ticks on progress bar
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(bx, by, bw, bh);
+    for (let k = 1; k < 3; k++) {
+      const tx = bx + (bw * k) / 3;
+      ctx.beginPath();
+      ctx.moveTo(tx, by);
+      ctx.lineTo(tx, by + bh);
+      ctx.stroke();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+
+    // 1. Solid Chroma Key Background (#00FF00)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Populate obstacle mound heightfield
+    populateField(phase);
+
+    // 3. Corridor isometric plinth & survey grid
+    drawCorridorPlinth();
+
+    // 4. 3 dithered topographic obstacle mounds
+    drawObstacleMounds(phase);
+
+    // 5. Elevated Vermilion route with ground shadow projection
+    drawRoute(t, phase);
+
+    // 6. 4 isometric waypoint prisms, ripples & coordinate cards
+    drawWaypoints(t, phase);
+
+    // 7. Cohesive distance & progress telemetry plaque
+    drawTelemetryPlaque(t);
+  }
+
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(5.8); // Show complete route state cleanly for reduced motion
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      render((now - startTime) * 0.001);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

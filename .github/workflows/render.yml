@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       asset:
-        description: 'Target: "all" (semua 20 aset), "celebration" (Party, New Year, Disco, Firework), "aspirations" (Goal, Rocket, Growth, Trophy), "science" (Cartography, Celestial, Epicycle, Orrery, Earth), atau nama file spesifik (misal: bullseye_goal_hit.html)'
+        description: 'Target: "all" (semua 40 aset), "topo" (Isometric Cartography), "chrono" (Timeline Trackers), "feed" (Attention Economy), "thread" (Social Signals), "splitflap" (Market Microstructure), "thermal" (Thermal Dither Ledger), "science" (Swiss Editorial & Instruments), atau nama konsep spesifik'
         required: false
         default: 'all'
       duration:
-        description: 'Durasi video dalam detik (kosongkan untuk default bawaan aset: 6s, 14s, 16s, 20s, 24s, 32s)'
+        description: 'Durasi video dalam detik (kosongkan untuk default bawaan aset: 8s, 10s, 12s, 14s, 16s, 18s, 20s, 24s, 32s)'
         required: false
         default: ''
       bg:
@@ -52,15 +52,20 @@ jobs:
           if [ -z "$ASSET_INPUT" ] || [ "$ASSET_INPUT" = "all" ]; then
             # Ambil seluruh file .html di folder assets/
             FILES=$(find assets -maxdepth 1 -name "*.html" -type f | sort)
-          elif [ "$ASSET_INPUT" = "celebration" ] || [ "$ASSET_INPUT" = "party" ]; then
-            # Khusus New Year & Celebration
-            FILES=$(find assets -maxdepth 1 \( -name "*disco*" -o -name "*popper*" -o -name "*carnival*" -o -name "*countdown*" -o -name "*celebration*" -o -name "*festival*" -o -name "*party*" -o -name "*firework*" -o -name "*retro_os*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "aspirations" ] || [ "$ASSET_INPUT" = "growth" ] || [ "$ASSET_INPUT" = "success" ]; then
-            # Khusus Ambition & Goal Achievements
-            FILES=$(find assets -maxdepth 1 \( -name "*bullseye*" -o -name "*growth*" -o -name "*rocket*" -o -name "*stairway*" -o -name "*summit*" -o -name "*compass*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "science" ] || [ "$ASSET_INPUT" = "geo" ] || [ "$ASSET_INPUT" = "astronomy" ]; then
-            # Khusus Swiss Editorial Astronomy & Cartography
-            FILES=$(find assets -maxdepth 1 \( -name "*cartography*" -o -name "*meridian*" -o -name "*epicycle*" -o -name "*equirectangular*" -o -name "*circle_arcs*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "topo" ] || [ "$ASSET_INPUT" = "cartography" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Isometric*" -o -name "*Elevation*" -o -name "*Stratum*" -o -name "*Topo*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "chrono" ] || [ "$ASSET_INPUT" = "reticle" ] || [ "$ASSET_INPUT" = "timeline" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Decade*" -o -name "*Radial Chronology*" -o -name "*Era Comparison*" -o -name "*Waypoint & Chronology*" -o -name "*Viewfinder*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "feed" ] || [ "$ASSET_INPUT" = "papercut" ] || [ "$ASSET_INPUT" = "attention" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Feed Reel*" -o -name "*Overload Card*" -o -name "*Doomscroll*" -o -name "*Attention Deck*" -o -name "*Feed Strip*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "thread" ] || [ "$ASSET_INPUT" = "chat" ] || [ "$ASSET_INPUT" = "dialogue" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Reply Thread*" -o -name "*Chat Exchange*" -o -name "*Burst & Ping*" -o -name "*Discussion Branching*" -o -name "*Speech-Card*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "splitflap" ] || [ "$ASSET_INPUT" = "market" ] || [ "$ASSET_INPUT" = "fintech" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Order Book*" -o -name "*Liquidity Spread*" -o -name "*Tick Tape*" -o -name "*Histogram*" -o -name "*Mechanical Shutter*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "thermal" ] || [ "$ASSET_INPUT" = "ledger" ] || [ "$ASSET_INPUT" = "dither" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Heatmap Waterfall*" -o -name "*Receipt Ledger*" -o -name "*Correlation Node*" -o -name "*Liquidity Clock*" -o -name "*Bayer Dither*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "science" ] || [ "$ASSET_INPUT" = "geo" ] || [ "$ASSET_INPUT" = "astronomy" ] || [ "$ASSET_INPUT" = "instruments" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Cartography*" -o -name "*Meridian*" -o -name "*Epicycle*" -o -name "*Projection*" -o -name "*Circle Arcs*" -o -name "*Oscilloscope*" -o -name "*Spectrum Analyzer*" -o -name "*Seismograph*" -o -name "*Collimator*" -o -name "*Vernier*" \) -type f | sort)
           else
             # Single asset atau pola kustom
             if [ -f "$ASSET_INPUT" ]; then
@@ -140,7 +145,9 @@ jobs:
       - id: asset-name
         run: |
           BASENAME=$(basename "${{ matrix.asset }}" .html)
+          SAFE_NAME=$(echo "$BASENAME" | tr -c '[:alnum:]_.-' '_')
           echo "basename=$BASENAME" >> "$GITHUB_OUTPUT"
+          echo "safename=$SAFE_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Render Video & Poster 4K
         run: |
@@ -157,7 +164,7 @@ jobs:
       - name: Upload Artefak Video (${{ steps.asset-name.outputs.basename }})
         uses: actions/upload-artifact@v4
         with:
-          name: video-${{ steps.asset-name.outputs.basename }}
+          name: video-${{ steps.asset-name.outputs.safename }}
           path: out/
           retention-days: 7
 
@@ -184,6 +191,9 @@ jobs:
           fi
           if [ -f "metadata/adobe_stock_metadata_with_notes.csv" ]; then
             cp metadata/adobe_stock_metadata_with_notes.csv all-rendered-videos/
+          fi
+          if [ -f "metadata/validation_report.md" ]; then
+            cp metadata/validation_report.md all-rendered-videos/
           fi
           echo "Daftar file dalam paket all-rendered-videos:"
           ls -la all-rendered-videos/

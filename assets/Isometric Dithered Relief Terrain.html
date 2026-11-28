@@ -1,0 +1,965 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Isometric Dithered Relief Terrain — Cartography Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 12.0; // seconds (seamless deterministic loop)
+  const TAU = Math.PI * 2;
+
+  // Locked Palette (2.5D Isometric Dithered Survey Print)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_INK    = '#111111'; // Hitam Tinta
+  const COL_PAPER  = '#F5F2EB'; // Putih Kertas Gading
+  const COL_ACCENT = '#FF3B1D'; // Merah Sinyal (Vermilion)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  // Isometric Projection Geometry (generous 240px+ safe margin on all sides)
+  const CX = W * 0.5;
+  const CY = 1200;
+  const SCALE_X = 630;
+  const SCALE_Y = 315;
+  const SCALE_Z = 470;
+  const PLINTH_DEPTH = 86;
+
+  function isoProject(u, v, z) {
+    return {
+      x: CX + (u - v) * SCALE_X,
+      y: CY + (u + v) * SCALE_Y - z * SCALE_Z
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1-Bit Ordered Bayer Dithering Patterns (4x4 matrix, 4px crisp dots for 4K)
+  // ---------------------------------------------------------------------------
+  const BAYER_4X4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  // Generate 9 discrete 1-bit dither density levels (0 = lightest, 8 = darkest)
+  // Capped at 13/16 so even deep shadow walls retain crisp visible 1-bit dot-matrix texture
+  const DITHER_THRESHOLDS = [2, 3, 5, 7, 9, 11, 13, 14, 15];
+  const ditherPatterns = DITHER_THRESHOLDS.map((thresh) => {
+    const dotSize = 4; // Crisp 4x4px 1-bit ink dots at 4K resolution
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_INK;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < thresh) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  });
+
+  // Also a subtle 8x8 sparse stipple pattern for plinth highlight face
+  function createStipplePattern(step, dot) {
+    const tile = document.createElement('canvas');
+    tile.width = step;
+    tile.height = step;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, step, step);
+    tctx.fillStyle = COL_INK;
+    tctx.fillRect(0, 0, dot, dot);
+    tctx.fillRect(step >> 1, step >> 1, dot, dot);
+    return ctx.createPattern(tile, 'repeat');
+  }
+  const plinthLeftPattern  = ditherPatterns[2]; // Medium-light 1-bit dither
+  const plinthRightPattern = ditherPatterns[5]; // Dense shadow 1-bit dither
+  const accentDitherPattern = (() => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_ACCENT;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < 7) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  })();
+  const subtleGridStipple = createStipplePattern(16, 2);
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Periodic Heightfield (100% seamless over phase 0..2PI)
+  // ---------------------------------------------------------------------------
+  const GRID_N = 64; // 64x64 marching squares resolution
+  const field = new Float32Array((GRID_N + 1) * (GRID_N + 1));
+
+  // Three sculpturally distinct topographic massifs with valleys & staggered breathing phases
+  const PEAKS = [
+    {
+      id: 'P-01',
+      baseU: -0.28, baseV: -0.20,
+      driftU: 0.030, driftV: 0.022,
+      baseAmp: 1.04, modAmp: 0.11,
+      sx: 0.24, sy: 0.20, rot: 0.48,
+      phaseOffset: 0.0,
+      baseElevM: 2180, scaleElevM: 640
+    },
+    {
+      id: 'P-02',
+      baseU: 0.36, baseV: -0.28,
+      driftU: -0.025, driftV: 0.028,
+      baseAmp: 0.78, modAmp: 0.10,
+      sx: 0.21, sy: 0.19, rot: -0.35,
+      phaseOffset: (TAU / 3),
+      baseElevM: 1620, scaleElevM: 540
+    },
+    {
+      id: 'P-03',
+      baseU: 0.14, baseV: 0.36,
+      driftU: 0.022, driftV: -0.026,
+      baseAmp: 0.64, modAmp: 0.09,
+      sx: 0.22, sy: 0.18, rot: 0.72,
+      phaseOffset: (TAU * 2 / 3),
+      baseElevM: 1240, scaleElevM: 480
+    }
+  ];
+
+  // Precomputed ridge parameters for organic geological saddles & spurs
+  const RIDGES = [
+    { u: -0.48, v: 0.22, amp: 0.34, sx: 0.19, sy: 0.16, rot: 0.25, pOff: 1.1 },
+    { u: 0.04,  v: -0.22, amp: 0.26, sx: 0.24, sy: 0.14, rot: -0.45, pOff: 2.6 },
+    { u: -0.06, v: 0.10, amp: 0.28, sx: 0.20, sy: 0.15, rot: 0.85, pOff: 4.2 },
+    { u: 0.44,  v: 0.16, amp: 0.26, sx: 0.17, sy: 0.19, rot: -0.15, pOff: 5.0 }
+  ];
+
+  // Shared Terrace Elevation Configuration (used by both terraces and pin anchoring)
+  const NUM_LEVELS = 13;
+  const MIN_LVL = 0.085;
+  const MAX_LVL = 1.12;
+  const STEP_H = (MAX_LVL - MIN_LVL) / (NUM_LEVELS - 1);
+
+  function getTerraceZ(k, phase) {
+    const level = MIN_LVL + k * STEP_H;
+    const tierStagger = 0.011 * Math.sin(phase - k * 0.42);
+    return level + tierStagger;
+  }
+
+  function snapHeightToTerraceZ(h, phase) {
+    if (h < MIN_LVL) return 0;
+    const k = Math.min(NUM_LEVELS - 1, Math.floor((h - MIN_LVL) / STEP_H));
+    return getTerraceZ(k, phase);
+  }
+
+  function smoothEdgeWindow(u, v) {
+    // Smoothly tapers height to 0 near |u|=0.92 or |v|=0.92 so all contours stay closed inside slab
+    const ax = Math.max(0, 1 - Math.pow(Math.abs(u) / 0.92, 6));
+    const ay = Math.max(0, 1 - Math.pow(Math.abs(v) / 0.92, 6));
+    return ax * ay;
+  }
+
+  function evalHeight(u, v, phase) {
+    const win = smoothEdgeWindow(u, v);
+    if (win <= 0.0001) return 0;
+
+    let h = 0;
+
+    // Main staggered peaks
+    for (let i = 0; i < PEAKS.length; i++) {
+      const p = PEAKS[i];
+      const cu = p.baseU + p.driftU * Math.sin(phase + p.phaseOffset);
+      const cv = p.baseV + p.driftV * Math.cos(phase + p.phaseOffset);
+      const du = u - cu;
+      const dv = v - cv;
+      const c = Math.cos(p.rot);
+      const s = Math.sin(p.rot);
+      const ru = du * c - dv * s;
+      const rv = du * s + dv * c;
+      const amp = p.baseAmp + p.modAmp * Math.sin(phase + p.phaseOffset)
+                            + (p.modAmp * 0.22) * Math.cos(2 * phase + p.phaseOffset);
+      h += amp * Math.exp(-((ru * ru) / (2 * p.sx * p.sx) + (rv * rv) / (2 * p.sy * p.sy)));
+    }
+
+    // Secondary connecting ridges
+    for (let i = 0; i < RIDGES.length; i++) {
+      const r = RIDGES[i];
+      const du = u - r.u;
+      const dv = v - r.v;
+      const c = Math.cos(r.rot);
+      const s = Math.sin(r.rot);
+      const ru = du * c - dv * s;
+      const rv = du * s + dv * c;
+      const amp = r.amp * (1 + 0.18 * Math.sin(phase + r.pOff));
+      h += amp * Math.exp(-((ru * ru) / (2 * r.sx * r.sx) + (rv * rv) / (2 * r.sy * r.sy)));
+    }
+
+    // Subtle geological harmonic undulation (periodic in phase)
+    const wave = 0.042 * Math.sin(u * 4.2 + v * 3.1 + phase)
+               + 0.028 * Math.cos(u * 5.8 - v * 4.4 - phase);
+    h += wave * Math.min(1, h * 2.2);
+
+    return Math.max(0, h * win);
+  }
+
+  function evalGradient(u, v, phase) {
+    const eps = 0.015;
+    const dhdu = (evalHeight(u + eps, v, phase) - evalHeight(u - eps, v, phase)) / (2 * eps);
+    const dhdv = (evalHeight(u, v + eps, phase) - evalHeight(u, v - eps, phase)) / (2 * eps);
+    return { dhdu, dhdv };
+  }
+
+  function populateField(phase) {
+    for (let j = 0; j <= GRID_N; j++) {
+      const v = -1 + (2 * j) / GRID_N;
+      const row = j * (GRID_N + 1);
+      for (let i = 0; i <= GRID_N; i++) {
+        const u = -1 + (2 * i) / GRID_N;
+        field[row + i] = evalHeight(u, v, phase);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Marching Squares Contour Extractor (consistent CCW winding around highs)
+  // ---------------------------------------------------------------------------
+  // Edge indices: 0=bottom(v0), 1=right(u1), 2=top(v1), 3=left(u0)
+  // Each pair [eStart, eEnd] is oriented so that HIGHER values lie to the LEFT
+  // of the directed segment (eStart -> eEnd) in (u, v) space.
+  const MS_TABLE = {
+    0:  [],
+    1:  [[3, 0]],
+    2:  [[0, 1]],
+    3:  [[3, 1]],
+    4:  [[1, 2]],
+    5:  [[3, 2], [1, 0]], // saddle
+    6:  [[0, 2]],
+    7:  [[3, 2]],
+    8:  [[2, 3]],
+    9:  [[2, 0]],
+    10: [[0, 3], [2, 1]], // saddle
+    11: [[2, 1]],
+    12: [[1, 3]],
+    13: [[1, 0]],
+    14: [[0, 3]],
+    15: []
+  };
+
+  function extractContourLoops(level) {
+    const segments = [];
+    const step = 2 / GRID_N;
+    const stride = GRID_N + 1;
+
+    for (let j = 0; j < GRID_N; j++) {
+      const v0 = -1 + j * step;
+      const v1 = v0 + step;
+      const r0 = j * stride;
+      const r1 = (j + 1) * stride;
+
+      for (let i = 0; i < GRID_N; i++) {
+        const h0 = field[r0 + i];     // (u0, v0) bit 0
+        const h1 = field[r0 + i + 1]; // (u1, v0) bit 1
+        const h2 = field[r1 + i + 1]; // (u1, v1) bit 2
+        const h3 = field[r1 + i];     // (u0, v1) bit 3
+
+        let idx = 0;
+        if (h0 >= level) idx |= 1;
+        if (h1 >= level) idx |= 2;
+        if (h2 >= level) idx |= 4;
+        if (h3 >= level) idx |= 8;
+
+        if (idx === 0 || idx === 15) continue;
+
+        const u0 = -1 + i * step;
+        const u1 = u0 + step;
+
+        let pairs = MS_TABLE[idx];
+        // Asymptotic decider for saddle cases 5 and 10
+        if (idx === 5 || idx === 10) {
+          const avg = 0.25 * (h0 + h1 + h2 + h3);
+          if (idx === 5) {
+            pairs = (avg >= level) ? [[3, 2], [1, 0]] : [[3, 0], [1, 2]];
+          } else {
+            pairs = (avg >= level) ? [[0, 3], [2, 1]] : [[0, 1], [2, 3]];
+          }
+        }
+
+        const edgePoint = (e) => {
+          let t;
+          if (e === 0) {
+            t = (level - h0) / (h1 - h0 || 1e-9);
+            return { u: u0 + t * step, v: v0, key: `H_${i}_${j}` };
+          } else if (e === 1) {
+            t = (level - h1) / (h2 - h1 || 1e-9);
+            return { u: u1, v: v0 + t * step, key: `V_${i + 1}_${j}` };
+          } else if (e === 2) {
+            t = (level - h3) / (h2 - h3 || 1e-9);
+            return { u: u0 + t * step, v: v1, key: `H_${i}_${j + 1}` };
+          } else {
+            t = (level - h0) / (h3 - h0 || 1e-9);
+            return { u: u0, v: v0 + t * step, key: `V_${i}_${j}` };
+          }
+        };
+
+        for (let p = 0; p < pairs.length; p++) {
+          const a = edgePoint(pairs[p][0]);
+          const b = edgePoint(pairs[p][1]);
+          segments.push({ a, b });
+        }
+      }
+    }
+
+    // Chain directed segments into closed loops using exact topological edge keys
+    const nextMap = new Map();
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!nextMap.has(seg.a.key)) {
+        nextMap.set(seg.a.key, seg);
+      }
+    }
+
+    const visited = new Set();
+    const loops = [];
+
+    for (let i = 0; i < segments.length; i++) {
+      const startSeg = segments[i];
+      if (visited.has(startSeg.a.key)) continue;
+
+      const loop = [];
+      let curr = startSeg;
+      let safety = 0;
+
+      while (curr && !visited.has(curr.a.key) && safety < 4000) {
+        visited.add(curr.a.key);
+        loop.push({ u: curr.a.u, v: curr.a.v });
+        curr = nextMap.get(curr.b.key);
+        safety++;
+      }
+
+      if (loop.length >= 6) {
+        // Light Laplacian smoothing (1 pass) for crisp architectural curves without shrinking
+        const smoothed = new Array(loop.length);
+        for (let k = 0; k < loop.length; k++) {
+          const prev = loop[(k - 1 + loop.length) % loop.length];
+          const cur  = loop[k];
+          const next = loop[(k + 1) % loop.length];
+          smoothed[k] = {
+            u: cur.u * 0.56 + (prev.u + next.u) * 0.22,
+            v: cur.v * 0.56 + (prev.v + next.v) * 0.22
+          };
+        }
+        loops.push(smoothed);
+      }
+    }
+
+    return loops;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawing Helpers: Architectural Plinth, Survey Grid, Terraces & Pins
+  // ---------------------------------------------------------------------------
+  function drawPlinthAndGrid() {
+    const pTop   = isoProject(-1, -1, 0);
+    const pRight = isoProject( 1, -1, 0);
+    const pBot   = isoProject( 1,  1, 0);
+    const pLeft  = isoProject(-1,  1, 0);
+
+    // 1. Left-front plinth wall (u = -1..1, v = 1)
+    ctx.beginPath();
+    ctx.moveTo(pLeft.x, pLeft.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pBot.x, pBot.y + PLINTH_DEPTH);
+    ctx.lineTo(pLeft.x, pLeft.y + PLINTH_DEPTH);
+    ctx.closePath();
+    ctx.fillStyle = plinthLeftPattern;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.lineJoin = 'miter';
+    ctx.stroke();
+
+    // 2. Right-front plinth wall (u = 1, v = -1..1) - deeper shadow dither
+    ctx.beginPath();
+    ctx.moveTo(pBot.x, pBot.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pRight.x, pRight.y + PLINTH_DEPTH);
+    ctx.lineTo(pBot.x, pBot.y + PLINTH_DEPTH);
+    ctx.closePath();
+    ctx.fillStyle = plinthRightPattern;
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // Subtle horizontal stratum groove along plinth walls
+    const grooveY = PLINTH_DEPTH * 0.52;
+    ctx.beginPath();
+    ctx.moveTo(pLeft.x, pLeft.y + grooveY);
+    ctx.lineTo(pBot.x, pBot.y + grooveY);
+    ctx.lineTo(pRight.x, pRight.y + grooveY);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // 3. Top slab surface (Paper Ivory #F5F2EB)
+    ctx.beginPath();
+    ctx.moveTo(pTop.x, pTop.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pLeft.x, pLeft.y);
+    ctx.closePath();
+    ctx.fillStyle = COL_PAPER;
+    ctx.fill();
+
+    // 4. Precision Survey Grid on Top Slab (8x8 subdivisions)
+    const DIVS = 8;
+    ctx.save();
+    ctx.clip();
+
+    ctx.strokeStyle = COL_INK;
+    for (let k = 1; k < DIVS; k++) {
+      const t = -1 + (2 * k) / DIVS;
+      const isMajor = (k % 2 === 0);
+
+      // Constant u lines
+      const a1 = isoProject(t, -1, 0);
+      const b1 = isoProject(t,  1, 0);
+      ctx.beginPath();
+      ctx.moveTo(a1.x, a1.y);
+      ctx.lineTo(b1.x, b1.y);
+      ctx.lineWidth = isMajor ? 2.0 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.42 : 0.18;
+      ctx.stroke();
+
+      // Constant v lines
+      const a2 = isoProject(-1, t, 0);
+      const b2 = isoProject( 1, t, 0);
+      ctx.beginPath();
+      ctx.moveTo(a2.x, a2.y);
+      ctx.lineTo(b2.x, b2.y);
+      ctx.lineWidth = isMajor ? 2.0 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.42 : 0.18;
+      ctx.stroke();
+    }
+
+    // Crisp '+' survey crosshairs at major intersections
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 2.2;
+    const crossSize = 10;
+    for (let ku = 2; ku < DIVS; ku += 2) {
+      for (let kv = 2; kv < DIVS; kv += 2) {
+        const u = -1 + (2 * ku) / DIVS;
+        const v = -1 + (2 * kv) / DIVS;
+        const pt = isoProject(u, v, 0);
+        ctx.beginPath();
+        ctx.moveTo(pt.x - crossSize, pt.y);
+        ctx.lineTo(pt.x + crossSize, pt.y);
+        ctx.moveTo(pt.x, pt.y - crossSize * 0.5);
+        ctx.lineTo(pt.x, pt.y + crossSize * 0.5);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // Crisp slab top perimeter border
+    ctx.beginPath();
+    ctx.moveTo(pTop.x, pTop.y);
+    ctx.lineTo(pRight.x, pRight.y);
+    ctx.lineTo(pBot.x, pBot.y);
+    ctx.lineTo(pLeft.x, pLeft.y);
+    ctx.closePath();
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // 5. Isometric Coordinate Tick Marks & Numeric Axis Labels (opaque paper pills so Chroma Key stays razor clean)
+    const LABELS_U = ['01', '02', '03', '04', '05', '06', '07', '08'];
+    const LABELS_V = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
+
+    ctx.font = '700 26px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    // Along left-front plinth edge (v = 1, varying u)
+    for (let k = 0; k <= DIVS; k++) {
+      const u = -1 + (2 * k) / DIVS;
+      const pt = isoProject(u, 1, 0);
+      // Tick mark down the plinth wall
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(pt.x, pt.y + (k % 2 === 0 ? 22 : 13));
+      ctx.lineWidth = k % 2 === 0 ? 3 : 2;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Label pill on midpoint of each major segment (every 2nd)
+      if (k < DIVS && k % 2 === 0) {
+        const um = -1 + (2 * (k + 0.5)) / DIVS;
+        const pMid = isoProject(um, 1, 0);
+        drawOpaqueLabelPill(pMid.x - 42, pMid.y + PLINTH_DEPTH + 36, LABELS_U[k], false);
+      }
+    }
+
+    // Along right-front plinth edge (u = 1, varying v)
+    for (let k = 0; k <= DIVS; k++) {
+      const v = -1 + (2 * k) / DIVS;
+      const pt = isoProject(1, v, 0);
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(pt.x, pt.y + (k % 2 === 0 ? 22 : 13));
+      ctx.lineWidth = k % 2 === 0 ? 3 : 2;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      if (k < DIVS && k % 2 === 0) {
+        const vm = -1 + (2 * (k + 0.5)) / DIVS;
+        const pMid = isoProject(1, vm, 0);
+        drawOpaqueLabelPill(pMid.x + 42, pMid.y + PLINTH_DEPTH + 36, LABELS_V[k], false);
+      }
+    }
+
+    // Small architectural North indicator chip at top-right corner of slab
+    const pNorth = isoProject(0.88, -0.88, 0);
+    ctx.save();
+    ctx.translate(pNorth.x, pNorth.y);
+    ctx.fillStyle = COL_ACCENT;
+    ctx.beginPath();
+    ctx.moveTo(0, -14);
+    ctx.lineTo(14, 0);
+    ctx.lineTo(0, 14);
+    ctx.lineTo(-14, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawOpaqueLabelPill(x, y, text, isAccent) {
+    const padX = 14;
+    const h = 38;
+    const w = Math.max(54, text.length * 16 + padX * 2);
+    const rx = Math.round(x - w * 0.5);
+    const ry = Math.round(y - h * 0.5);
+
+    ctx.fillStyle = isAccent ? COL_ACCENT : COL_PAPER;
+    ctx.fillRect(rx, ry, w, h);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(rx, ry, w, h);
+
+    ctx.fillStyle = isAccent ? COL_PAPER : COL_INK;
+    ctx.fillText(text, Math.round(x), Math.round(y + 1));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw Topographic Terraces with 1-Bit Dithered Vertical Cliff Walls
+  // ---------------------------------------------------------------------------
+  function drawTopographicTerraces(phase) {
+    // Subtle quantized phase step for rhythmic 1-bit print shimmer (24 steps/loop)
+    const steppedPhase = Math.floor((phase / TAU) * 24) / 24;
+    const ditherShift = Math.round(Math.sin(steppedPhase * TAU) * 0.6);
+
+    for (let k = 0; k < NUM_LEVELS; k++) {
+      const level = MIN_LVL + k * STEP_H;
+      const zTop = getTerraceZ(k, phase);
+      const zBot = Math.max(0, k === 0 ? 0 : getTerraceZ(k - 1, phase));
+      const wallDropPx = Math.max(8, (zTop - zBot) * SCALE_Z);
+
+      const loops = extractContourLoops(level);
+      if (loops.length === 0) continue;
+
+      // Project all loops at zTop
+      const projLoops = loops.map((loop) =>
+        loop.map((pt) => isoProject(pt.u, pt.v, zTop))
+      );
+
+      // Collect all front-facing vertical cliff quads across all loops at this tier
+      const wallQuads = [];
+      for (let li = 0; li < loops.length; li++) {
+        const loopUV = loops[li];
+        const loopXY = projLoops[li];
+        const len = loopXY.length;
+
+        for (let i = 0; i < len; i++) {
+          const iNext = (i + 1) % len;
+          const p0 = loopXY[i];
+          const p1 = loopXY[iNext];
+
+          // Segment vector in screen space
+          const dx = p1.x - p0.x;
+          const dy = p1.y - p0.y;
+          const segLen = Math.hypot(dx, dy);
+          if (segLen < 0.5) continue;
+
+          // Outward normal check via field gradient at midpoint
+          const midU = 0.5 * (loopUV[i].u + loopUV[iNext].u);
+          const midV = 0.5 * (loopUV[i].v + loopUV[iNext].v);
+          const grad = evalGradient(midU, midV, phase);
+          // Outward direction in (u,v) is (-dhdu, -dhdv)
+          const outU = -grad.dhdu;
+          const outV = -grad.dhdv;
+          // Project outward normal into isometric screen space
+          const nx = (outU - outV) * SCALE_X;
+          const ny = (outU + outV) * SCALE_Y;
+
+          // Front-facing iff outward normal points downward (+Y) toward camera
+          if (ny <= 0) continue;
+
+          const nLen = Math.hypot(nx, ny) || 1;
+          const nnx = nx / nLen;
+          const nny = ny / nLen;
+
+          // Directional architectural sun from top-left (-0.78, -0.62)
+          const dotLight = nnx * (-0.78) + nny * (-0.62);
+          // Map dotLight [-1..1] to dither density index [1..6] so dot-matrix texture stays visible
+          let shadeNorm = (1 - (dotLight * 0.5 + 0.5)); // 0 = bright, 1 = shadow
+          shadeNorm = Math.min(1, Math.max(0, shadeNorm * 0.85 + (1 - k / NUM_LEVELS) * 0.18));
+          let dIdx = Math.round(shadeNorm * 5) + 1 + ditherShift;
+          dIdx = Math.max(1, Math.min(6, dIdx));
+
+          wallQuads.push({
+            x0: p0.x, y0: p0.y,
+            x1: p1.x, y1: p1.y,
+            midY: 0.5 * (p0.y + p1.y),
+            dIdx
+          });
+        }
+      }
+
+      // Painter's sort wall quads back-to-front (ascending midY)
+      wallQuads.sort((a, b) => a.midY - b.midY);
+
+      // Draw dithered vertical cliff walls (slight 1px horizontal overlap prevents hairline seams)
+      const isTopAccentTier = (k === NUM_LEVELS - 1);
+      for (let q = 0; q < wallQuads.length; q++) {
+        const wq = wallQuads[q];
+        ctx.beginPath();
+        ctx.moveTo(wq.x0, wq.y0);
+        ctx.lineTo(wq.x1, wq.y1);
+        ctx.lineTo(wq.x1, wq.y1 + wallDropPx + 1.5);
+        ctx.lineTo(wq.x0, wq.y0 + wallDropPx + 1.5);
+        ctx.closePath();
+        ctx.fillStyle = isTopAccentTier ? accentDitherPattern : ditherPatterns[wq.dIdx];
+        ctx.fill();
+      }
+
+      // Draw crisp bottom silhouette stroke of front-facing walls
+      ctx.beginPath();
+      for (let q = 0; q < wallQuads.length; q++) {
+        const wq = wallQuads[q];
+        ctx.moveTo(wq.x0, wq.y0 + wallDropPx);
+        ctx.lineTo(wq.x1, wq.y1 + wallDropPx);
+      }
+      ctx.lineWidth = (k % 3 === 0) ? 2.6 : 1.6;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Draw top terrace cap (solid Paper Ivory #F5F2EB, evenodd for clean depressions)
+      ctx.beginPath();
+      for (let li = 0; li < projLoops.length; li++) {
+        const pts = projLoops[li];
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.closePath();
+      }
+      ctx.fillStyle = COL_PAPER;
+      ctx.fill('evenodd');
+
+      // Crisp contour outline (hierarchy: major index contours thicker, apex highlighted)
+      const isMajorContour = (k % 3 === 0);
+      ctx.lineWidth = isTopAccentTier ? 3.8 : (isMajorContour ? 3.4 : 2.1);
+      ctx.strokeStyle = isTopAccentTier ? COL_ACCENT : COL_INK;
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Draw 3 Floating Elevation Pins with Follow-Through & Tabular Number Ticker
+  // ---------------------------------------------------------------------------
+  function drawElevationPins(phase) {
+    // Evaluate exact peak screen positions and sort back-to-front by Y
+    const pinData = PEAKS.map((p, idx) => {
+      const u = p.baseU + p.driftU * Math.sin(phase + p.phaseOffset);
+      const v = p.baseV + p.driftV * Math.cos(phase + p.phaseOffset);
+      const h = evalHeight(u, v, phase);
+      // Anchor flush onto the actual rendered top terrace surface at (u, v)
+      const surfaceZ = snapHeightToTerraceZ(h, phase);
+      const anchor = isoProject(u, v, surfaceZ);
+
+      // Gentle follow-through float (phase-lagged by 0.45 rad)
+      const stemBase = idx === 0 ? 175 : (idx === 1 ? 155 : 145);
+      const floatLag = 14 * Math.sin(phase + p.phaseOffset - 0.45);
+      const stemH = stemBase + floatLag;
+
+      // Quantized elevation readout (steps of 5M for survey instrument precision)
+      const rawMeters = p.baseElevM + h * p.scaleElevM;
+      const quantMeters = Math.round(rawMeters / 5) * 5;
+
+      // Subtle pulse on target ring synchronized with peak apex
+      const pulse = 0.5 + 0.5 * Math.sin(phase + p.phaseOffset);
+
+      return {
+        id: p.id,
+        anchor,
+        stemH,
+        meters: quantMeters,
+        pulse,
+        isPrimary: idx === 0
+      };
+    });
+
+    pinData.sort((a, b) => a.anchor.y - b.anchor.y);
+
+    for (let i = 0; i < pinData.length; i++) {
+      const pin = pinData[i];
+      const ax = pin.anchor.x;
+      const ay = pin.anchor.y;
+      const topY = ay - pin.stemH;
+
+      // 1. Isometric diamond target ring on the peak surface
+      const rOuter = (pin.isPrimary ? 28 : 22) + pin.pulse * 6;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay - rOuter * 0.5);
+      ctx.lineTo(ax + rOuter, ay);
+      ctx.lineTo(ax, ay + rOuter * 0.5);
+      ctx.lineTo(ax - rOuter, ay);
+      ctx.closePath();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = COL_ACCENT;
+      ctx.stroke();
+
+      // Solid anchor dot
+      ctx.beginPath();
+      ctx.arc(ax, ay, 7, 0, TAU);
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // 2. Vertical pin stem (architectural hairline with mid tick)
+      ctx.beginPath();
+      ctx.moveTo(ax, ay - 7);
+      ctx.lineTo(ax, topY + 26);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Accent tick mark along stem
+      const tickY = ay - pin.stemH * 0.48;
+      ctx.beginPath();
+      ctx.moveTo(ax - 9, tickY);
+      ctx.lineTo(ax + 9, tickY);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = COL_ACCENT;
+      ctx.stroke();
+
+      // 3. Neo-Brutalist Survey Readout Tag (100% opaque for clean Chroma Key)
+      const tagW = pin.isPrimary ? 210 : 196;
+      const tagH = 54;
+      const tx = Math.round(ax - tagW * 0.5);
+      const ty = Math.round(topY - tagH * 0.5);
+
+      // Hard architectural offset shadow (solid ink, zero alpha blur -> clean Chroma Key)
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(tx + 7, ty + 7, tagW, tagH);
+
+      // Main paper card
+      ctx.fillStyle = COL_PAPER;
+      ctx.fillRect(tx, ty, tagW, tagH);
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.strokeRect(tx, ty, tagW, tagH);
+
+      // Left signal vermilion status block
+      const blockW = 46;
+      ctx.fillStyle = COL_ACCENT;
+      ctx.fillRect(tx + 3.5, ty + 3.5, blockW - 3.5, tagH - 7);
+      ctx.beginPath();
+      ctx.moveTo(tx + blockW, ty);
+      ctx.lineTo(tx + blockW, ty + tagH);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = COL_INK;
+      ctx.stroke();
+
+      // Small white diamond glyph inside accent block
+      const gx = tx + blockW * 0.5 + 1;
+      const gy = ty + tagH * 0.5;
+      ctx.fillStyle = COL_PAPER;
+      ctx.beginPath();
+      ctx.moveTo(gx, gy - 9);
+      ctx.lineTo(gx + 9, gy);
+      ctx.lineTo(gx, gy + 9);
+      ctx.lineTo(gx - 9, gy);
+      ctx.closePath();
+      ctx.fill();
+
+      // Tabular elevation readout (e.g. "2480M")
+      ctx.font = '700 28px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = COL_INK;
+      ctx.fillText(`${pin.meters}M`, tx + blockW + (tagW - blockW) * 0.5, gy + 1);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Subtle Architectural Scale Bar & Elevation Legend (Safe Margin Bottom-Left)
+  // ---------------------------------------------------------------------------
+  function drawArchitecturalScaleLegend(phase) {
+    // Anchored cleanly at bottom-left within safe margin (x=280, y=1840)
+    const lx = 280;
+    const ly = 1835;
+    const barW = 240;
+    const barH = 18;
+
+    // Backing paper plaque (100% opaque)
+    const pw = 296;
+    const ph = 86;
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(lx - 20 + 6, ly - 24 + 6, pw, ph);
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(lx - 20, ly - 24, pw, ph);
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = COL_INK;
+    ctx.strokeRect(lx - 20, ly - 24, pw, ph);
+
+    // 4 alternating scale segments (black / dither / paper / accent)
+    const segW = barW / 4;
+    for (let s = 0; s < 4; s++) {
+      const sx = lx + s * segW;
+      ctx.fillStyle = (s === 0) ? COL_INK : (s === 1 ? ditherPatterns[4] : (s === 2 ? COL_PAPER : COL_ACCENT));
+      ctx.fillRect(sx, ly, segW, barH);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = COL_INK;
+      ctx.strokeRect(sx, ly, segW, barH);
+    }
+
+    // Numeric metric scale ticks (tabular, language-neutral)
+    ctx.font = '700 20px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+    ctx.fillStyle = COL_INK;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText('0', lx, ly + 26);
+    ctx.textAlign = 'center';
+    ctx.fillText('500', lx + barW * 0.5, ly + 26);
+    ctx.textAlign = 'right';
+    ctx.fillText('1000M', lx + barW, ly + 26);
+
+    // Tiny synchronized phase indicator dot inside the plaque
+    const dotX = lx + (0.5 + 0.5 * Math.sin(phase)) * barW;
+    ctx.fillStyle = COL_ACCENT;
+    ctx.fillRect(Math.round(dotX - 4), ly - 9, 8, 6);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    // Wrap t cleanly into [0, LOOP_DURATION)
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+
+    // 1. Solid Chroma Key Background (#00FF00)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Populate deterministic heightfield for this exact phase
+    populateField(phase);
+
+    // 3. Architectural isometric base plinth & survey coordinate grid
+    drawPlinthAndGrid();
+
+    // 4. 2.5D stepped contour terraces with 1-bit Bayer dithered cliff walls
+    drawTopographicTerraces(phase);
+
+    // 5. Floating Vermilion elevation pins with follow-through & tabular ticker
+    drawElevationPins(phase);
+
+    // 6. Architectural scale bar plaque
+    drawArchitecturalScaleLegend(phase);
+  }
+
+  // Expose deterministic time hook for external HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  // Respect prefers-reduced-motion while keeping live 60fps default for capture
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

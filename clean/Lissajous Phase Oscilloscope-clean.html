@@ -1,0 +1,644 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>4K Lissajous Phase Oscilloscope — Scientific Instruments Vol. 02 (Clean / Non-HUD)</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #000000;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      background-color: #000000;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="3840" height="2160"></canvas>
+
+  <script>
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+
+    // =========================================================================
+    // 1. KONFIGURASI 4K, MODE CLEAN/HUD & PARAMETER HARMONIK
+    // =========================================================================
+    const WIDTH = 3840;
+    const HEIGHT = 2160;
+    const FPS = 60;
+    const DURATION_SEC = 18; // 1 siklus pergeseran fase 360° = 18 detik (1080 frame)
+    const TOTAL_FRAMES = FPS * DURATION_SEC;
+
+    const TWO_PI = Math.PI * 2;
+    const DEG2RAD = Math.PI / 180;
+
+    // Toggle otomatis Clean Version lewat query URL (?clean=1) untuk ekspor bundle
+    const urlParams = new URLSearchParams(window.location.search);
+    const SHOW_HUD = false;
+
+    // Parameter Harmonik Lissajous (Bilangan Bulat agar 100% Seamless)
+    const FREQ_X = 3;         // 300 Hz (Kanal X)
+    const FREQ_Y = 4;         // 400 Hz (Kanal Y)
+    const BEAM_CYCLES = 4;    // Jumlah putaran penuh titik electron beam per siklus loop
+
+    // Tata Letak Klaster Instrumen (Terpusat Presisi di Kanvas 4K)
+    const XY_SIZE = 1220;     // Layar Graticule Utama 10x10 divisi (122px/div)
+    const STRIP_THICK = 220;  // Ketebalan strip waveform CH-X (atas) & CH-Y (kanan)
+    const GAP = 34;           // Jarak antar panel
+
+    const CLUSTER_W = XY_SIZE + GAP + STRIP_THICK; // 1474px
+    const CLUSTER_H = STRIP_THICK + GAP + XY_SIZE; // 1474px
+
+    const CLUSTER_X = (WIDTH - CLUSTER_W) / 2;     // 1183px
+    const CLUSTER_Y = (HEIGHT - CLUSTER_H) / 2;
+
+    // Koordinat Panel Masing-Masing
+    const CHX_RECT = { x: CLUSTER_X, y: CLUSTER_Y, w: XY_SIZE, h: STRIP_THICK };
+    const DIAL_RECT = { x: CLUSTER_X + XY_SIZE + GAP, y: CLUSTER_Y, w: STRIP_THICK, h: STRIP_THICK };
+    const XY_RECT = { x: CLUSTER_X, y: CLUSTER_Y + STRIP_THICK + GAP, w: XY_SIZE, h: XY_SIZE };
+    const CHY_RECT = { x: CLUSTER_X + XY_SIZE + GAP, y: CLUSTER_Y + STRIP_THICK + GAP, w: STRIP_THICK, h: XY_SIZE };
+
+    const XY_CX = XY_RECT.x + XY_RECT.w / 2;
+    const XY_CY = XY_RECT.y + XY_RECT.h / 2;
+    const AMP = XY_SIZE * 0.40; // Amplitudo 4 divisi penuh (dari 5 divisi) agar lega
+
+    // =========================================================================
+    // 2. MATEMATIKA KURVA LISSAJOUS
+    // =========================================================================
+    function getLissajousNorm(t, delta) {
+      return {
+        nx: Math.sin(FREQ_X * t + delta),
+        ny: Math.sin(FREQ_Y * t)
+      };
+    }
+
+    function getLissajousPixel(t, delta) {
+      const { nx, ny } = getLissajousNorm(t, delta);
+      return {
+        x: XY_CX + nx * AMP,
+        y: XY_CY - ny * AMP,
+        nx,
+        ny
+      };
+    }
+
+    // =========================================================================
+    // 3. LAPISAN VISUAL INSTRUMEN
+    // =========================================================================
+
+    // Lapisan 1: Bingkai Registrasi Sudut Kanvas 4K
+    function drawRegistrationMarks() {
+      const padX = 140;
+      const padY = 120;
+      const mark = 28;
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
+      ctx.lineWidth = 2;
+      [
+        [padX, padY, 1, 1],
+        [WIDTH - padX, padY, -1, 1],
+        [padX, HEIGHT - padY, 1, -1],
+        [WIDTH - padX, HEIGHT - padY, -1, -1]
+      ].forEach(([x, y, dx, dy]) => {
+        ctx.beginPath();
+        ctx.moveTo(x, y + dy * mark);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x + dx * mark, y);
+        ctx.stroke();
+      });
+
+      // Garis penuntun horizontal halus di kiri & kanan klaster
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(CLUSTER_X - 240, XY_CY);
+      ctx.lineTo(CLUSTER_X - 42, XY_CY);
+      ctx.moveTo(CLUSTER_X + CLUSTER_W + 42, XY_CY);
+      ctx.lineTo(CLUSTER_X + CLUSTER_W + 240, XY_CY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Lapisan 2: Layar Graticule Osiloskop 10x10 Divisi & Sub-Ticks Kalibrasi
+    function drawOscilloscopeGraticule() {
+      const { x, y, w, h } = XY_RECT;
+      const div = w / 10; // 122px per divisi
+
+      ctx.save();
+
+      // Bingkai Utama Panel XY
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
+      ctx.lineWidth = 2.0;
+      ctx.strokeRect(x, y, w, h);
+
+      // Garis Grid Mayor (10x10 Divisi)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 1; i < 10; i++) {
+        if (i === 5) continue; // Sumbu tengah digambar terpisah
+        ctx.moveTo(x + i * div, y);
+        ctx.lineTo(x + i * div, y + h);
+        ctx.moveTo(x, y + i * div);
+        ctx.lineTo(x + w, y + i * div);
+      }
+      ctx.stroke();
+
+      // Tanda Bidik (+) di Persimpangan Divisi Genap
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1.5;
+      const cross = 5;
+      ctx.beginPath();
+      for (let gx = 1; gx < 10; gx++) {
+        for (let gy = 1; gy < 10; gy++) {
+          if (gx === 5 || gy === 5) continue;
+          const px = x + gx * div;
+          const py = y + gy * div;
+          ctx.moveTo(px - cross, py);
+          ctx.lineTo(px + cross, py);
+          ctx.moveTo(px, py - cross);
+          ctx.lineTo(px, py + cross);
+        }
+      }
+      ctx.stroke();
+
+      // Sumbu Tengah X & Y (0.0V Reference Axes)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(x, XY_CY);
+      ctx.lineTo(x + w, XY_CY);
+      ctx.moveTo(XY_CX, y);
+      ctx.lineTo(XY_CX, y + h);
+      ctx.stroke();
+
+      // Sub-Ticks Presisi pada Sumbu Tengah (5 sub-divisi per divisi = 50 ticks)
+      const subStep = div / 5;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      for (let i = 1; i < 50; i++) {
+        const isMajor = i % 5 === 0;
+        const tickLen = isMajor ? 12 : 6;
+        // Sumbu X
+        const tx = x + i * subStep;
+        ctx.moveTo(tx, XY_CY - tickLen);
+        ctx.lineTo(tx, XY_CY + tickLen);
+        // Sumbu Y
+        const ty = y + i * subStep;
+        ctx.moveTo(XY_CX - tickLen, ty);
+        ctx.lineTo(XY_CX + tickLen, ty);
+      }
+      ctx.stroke();
+
+      // Kotak Batas Amplitudo Maksimum (±1.0V Putus-putus Halus)
+      ctx.save();
+      ctx.setLineDash([5, 10]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1.4;
+      ctx.strokeRect(XY_CX - AMP, XY_CY - AMP, AMP * 2, AMP * 2);
+      ctx.restore();
+
+      // Label Skala Voltase Mikro di Sisi Kiri & Bawah Panel XY
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+      ctx.font = '500 17px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('+1.0V', x - 16, XY_CY - AMP);
+      ctx.fillText(' 0.0V', x - 16, XY_CY);
+      ctx.fillText('-1.0V', x - 16, XY_CY + AMP);
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText('-1.0V', XY_CX - AMP, y + h + 16);
+      ctx.fillText('0.0V', XY_CX, y + h + 16);
+      ctx.fillText('+1.0V', XY_CX + AMP, y + h + 16);
+
+      ctx.restore();
+    }
+
+    // Lapisan 3: Kurva Lissajous dengan Pendar Fosfor & Electron Beam Aktif
+    function drawLissajousCurve(delta, beamT) {
+      const SAMPLES = 720;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(XY_RECT.x, XY_RECT.y, XY_RECT.w, XY_RECT.h);
+      ctx.clip();
+
+      // Bangun Path Kurva Penuh
+      const buildCurvePath = () => {
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const t = (i / SAMPLES) * TWO_PI;
+          const pt = getLissajousPixel(t, delta);
+          if (i === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.closePath();
+      };
+
+      // Mode Additive untuk Efek Pendar Fosfor Alami (Luma-Safe)
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+
+      // Pass 1: Wide Soft Bloom
+      buildCurvePath();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.lineWidth = 18;
+      ctx.stroke();
+
+      // Pass 2: Mid Phosphor Halo
+      buildCurvePath();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 6.5;
+      ctx.stroke();
+
+      // Pass 3: Core Curve Tajam
+      buildCurvePath();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+
+      // Pass 4: Jejak Ekor Electron Beam (Memberi Arah Gerak Scan Real-Time)
+      const tailSteps = 80;
+      const tailSpan = 0.52; // Radian panjang ekor terang
+      for (let i = 1; i <= tailSteps; i++) {
+        const norm = i / tailSteps; // 0 = ekor, 1 = kepala beam
+        const t0 = beamT - (1 - (i - 1) / tailSteps) * tailSpan;
+        const t1 = beamT - (1 - norm) * tailSpan;
+        const p0 = getLissajousPixel(t0, delta);
+        const p1 = getLissajousPixel(t1, delta);
+
+        const alpha = Math.pow(norm, 2.2) * 0.85;
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`;
+        ctx.lineWidth = 3.2 + norm * 3.5;
+        ctx.stroke();
+      }
+
+      // Titik Kepala Electron Beam (Bright Phosphor Spot)
+      const head = getLissajousPixel(beamT, delta);
+      const spotGlow = ctx.createRadialGradient(head.x, head.y, 0, head.x, head.y, 34);
+      spotGlow.addColorStop(0, 'rgba(255, 255, 255, 1)');
+      spotGlow.addColorStop(0.25, 'rgba(255, 255, 255, 0.55)');
+      spotGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = spotGlow;
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 34, 0, TWO_PI);
+      ctx.fill();
+
+      ctx.restore();
+
+      // Reticle Target Kecil di Titik Electron Beam
+      ctx.save();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 5.5, 0, TWO_PI);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 14, 0, TWO_PI);
+      ctx.stroke();
+      ctx.restore();
+
+      return head;
+    }
+
+    // Lapisan 4: Strip Gelombang Sinkron CH-X (Atas) & CH-Y (Kanan) + Garis Proyeksi
+    function drawChannelStrips(delta, beamT, head) {
+      const WAVE_SPAN = TWO_PI * 0.65; // Rentang waktu yang tampil pada strip
+      const STEPS = 200;
+
+      ctx.save();
+
+      // --- A. GARIS PROYEKSI PUTUS-PUTUS DARI ELECTRON BEAM KE STRIP CH-X & CH-Y ---
+      ctx.save();
+      ctx.setLineDash([5, 8]);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      // Ke atas menuju CH-X
+      ctx.moveTo(head.x, head.y - 16);
+      ctx.lineTo(head.x, CHX_RECT.y + CHX_RECT.h);
+      // Ke kanan menuju CH-Y
+      ctx.moveTo(head.x + 16, head.y);
+      ctx.lineTo(CHY_RECT.x, head.y);
+      ctx.stroke();
+      ctx.restore();
+
+      // --- B. PANEL CH-X (ATAS — Amplitudo Horizontal, Waktu Mengalir Ke Atas) ---
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(CHX_RECT.x, CHX_RECT.y, CHX_RECT.w, CHX_RECT.h);
+
+      // Garis tengah nol (0V) & batas ±1V di CH-X
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(XY_CX, CHX_RECT.y);
+      ctx.lineTo(XY_CX, CHX_RECT.y + CHX_RECT.h);
+      ctx.moveTo(XY_CX - AMP, CHX_RECT.y);
+      ctx.lineTo(XY_CX - AMP, CHX_RECT.y + CHX_RECT.h);
+      ctx.moveTo(XY_CX + AMP, CHX_RECT.y);
+      ctx.lineTo(XY_CX + AMP, CHX_RECT.y + CHX_RECT.h);
+      ctx.stroke();
+
+      // Plot Gelombang Sinus CH-X
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(CHX_RECT.x, CHX_RECT.y, CHX_RECT.w, CHX_RECT.h);
+      ctx.clip();
+
+      ctx.beginPath();
+      for (let i = 0; i <= STEPS; i++) {
+        const u = i / STEPS; // 0 = tepi bawah (sejajar beam), 1 = tepi atas
+        const t = beamT - u * WAVE_SPAN;
+        const px = XY_CX + Math.sin(FREQ_X * t + delta) * AMP;
+        const py = CHX_RECT.y + CHX_RECT.h - u * CHX_RECT.h;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.restore();
+
+      // Titik Koneksi CH-X di tepi bawah strip
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(head.x, CHX_RECT.y + CHX_RECT.h, 5, 0, TWO_PI);
+      ctx.fill();
+
+      // Label Mikro CH-X
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.font = '600 17px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`CH-X // ${FREQ_X}f`, CHX_RECT.x + 16, CHX_RECT.y + 14);
+
+      // --- C. PANEL CH-Y (KANAN — Amplitudo Vertikal, Waktu Mengalir Ke Kanan) ---
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(CHY_RECT.x, CHY_RECT.y, CHY_RECT.w, CHY_RECT.h);
+
+      // Garis tengah nol (0V) & batas ±1V di CH-Y
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(CHY_RECT.x, XY_CY);
+      ctx.lineTo(CHY_RECT.x + CHY_RECT.w, XY_CY);
+      ctx.moveTo(CHY_RECT.x, XY_CY - AMP);
+      ctx.lineTo(CHY_RECT.x + CHY_RECT.w, XY_CY - AMP);
+      ctx.moveTo(CHY_RECT.x, XY_CY + AMP);
+      ctx.lineTo(CHY_RECT.x + CHY_RECT.w, XY_CY + AMP);
+      ctx.stroke();
+
+      // Plot Gelombang Sinus CH-Y
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(CHY_RECT.x, CHY_RECT.y, CHY_RECT.w, CHY_RECT.h);
+      ctx.clip();
+
+      ctx.beginPath();
+      for (let i = 0; i <= STEPS; i++) {
+        const u = i / STEPS; // 0 = tepi kiri (sejajar beam), 1 = tepi kanan
+        const t = beamT - u * WAVE_SPAN;
+        const px = CHY_RECT.x + u * CHY_RECT.w;
+        const py = XY_CY - Math.sin(FREQ_Y * t) * AMP;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.82)';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      ctx.restore();
+
+      // Titik Koneksi CH-Y di tepi kiri strip
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(CHY_RECT.x, head.y, 5, 0, TWO_PI);
+      ctx.fill();
+
+      // Label Mikro CH-Y
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.font = '600 17px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`CH-Y // ${FREQ_Y}f`, CHY_RECT.x + CHY_RECT.w - 16, CHY_RECT.y + 14);
+
+      ctx.restore();
+    }
+
+    // Lapisan 5: Sub-Dial Vektor Sudut Fase Δφ (Kotak Sudut Kanan Atas Klaster)
+    function drawPhaseVectorDial(delta) {
+      const dCX = DIAL_RECT.x + DIAL_RECT.w / 2;
+      const dCY = DIAL_RECT.y + DIAL_RECT.h / 2;
+      const dR = DIAL_RECT.w * 0.34;
+
+      ctx.save();
+
+      // Bingkai Kotak Dial
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(DIAL_RECT.x, DIAL_RECT.y, DIAL_RECT.w, DIAL_RECT.h);
+
+      // Lingkaran Skala Fase
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(dCX, dCY, dR, 0, TWO_PI);
+      ctx.stroke();
+
+      // 12 Ticks Derajat (Setiap 30°)
+      for (let i = 0; i < 12; i++) {
+        const a = (i * 30 - 90) * DEG2RAD;
+        const isQuad = i % 3 === 0;
+        const r0 = isQuad ? dR - 10 : dR - 5;
+        ctx.beginPath();
+        ctx.moveTo(dCX + Math.cos(a) * r0, dCY + Math.sin(a) * r0);
+        ctx.lineTo(dCX + Math.cos(a) * (dR + 3), dCY + Math.sin(a) * (dR + 3));
+        ctx.strokeStyle = isQuad ? 'rgba(255, 255, 255, 0.72)' : 'rgba(255, 255, 255, 0.28)';
+        ctx.lineWidth = isQuad ? 1.8 : 1.3;
+        ctx.stroke();
+      }
+
+      // Busur Terisi Menunjukkan Sudut Fase Saat Ini
+      const startA = -Math.PI / 2;
+      const endA = startA + delta;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(dCX, dCY, dR, startA, endA);
+      ctx.stroke();
+
+      // Jarum Vektor Fase
+      const vx = dCX + Math.cos(endA) * dR;
+      const vy = dCY + Math.sin(endA) * dR;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(dCX, dCY);
+      ctx.lineTo(vx, vy);
+      ctx.stroke();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(vx, vy, 4.2, 0, TWO_PI);
+      ctx.fill();
+
+      ctx.fillStyle = '#000000';
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(dCX, dCY, 5, 0, TWO_PI);
+      ctx.fill();
+      ctx.stroke();
+
+      // Label Sudut Mikro
+      const degTxt = `${((delta / TWO_PI) * 360).toFixed(0).padStart(3, '0')}°`;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+      ctx.font = '600 16px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText('Δφ', DIAL_RECT.x + 12, DIAL_RECT.y + 10);
+
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(degTxt, DIAL_RECT.x + DIAL_RECT.w - 12, DIAL_RECT.y + DIAL_RECT.h - 10);
+
+      ctx.restore();
+    }
+
+    // Lapisan 6: Telemetri 4 Sudut Bergaya Swiss Editorial (Dapat Dinonaktifkan via ?clean=1)
+    function drawTelemetryHUD(progress, delta, head) {
+      if (!SHOW_HUD) return;
+
+      const marginX = 185;
+      const topY = 175;
+      const bottomY = HEIGHT - 155;
+
+      const degVal = ((delta / TWO_PI) * 360).toFixed(1).padStart(5, '0');
+      const vxStr = (head.nx >= 0 ? '+' : '') + head.nx.toFixed(3);
+      const vyStr = (head.ny >= 0 ? '+' : '') + head.ny.toFixed(3);
+
+      ctx.save();
+
+      // --- KIRI ATAS: Judul & Spesifikasi Instrumen ---
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 36px "Helvetica Neue", "Inter", Arial, sans-serif';
+      ctx.fillText(`LISSAJOUS PHASE // ${FREQ_X}:${FREQ_Y}`, marginX, topY);
+
+      ctx.fillStyle = '#777777';
+      ctx.font = '500 22px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText('HARMONIC OSCILLOSCOPE  •  DUAL-CHANNEL XY', marginX, topY + 38);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(marginX, topY + 56, 84, 3);
+
+      // --- KANAN ATAS: Sudut Fase & Frekuensi Kanal ---
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#777777';
+      ctx.font = '500 20px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText('PHASE SHIFT (δ)', WIDTH - marginX, topY - 8);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '700 36px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`${degVal}°`, WIDTH - marginX, topY + 34);
+
+      ctx.fillStyle = '#888888';
+      ctx.font = '500 19px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`CH-X ${(FREQ_X * 100).toFixed(1)} Hz   |   CH-Y ${(FREQ_Y * 100).toFixed(1)} Hz`, WIDTH - marginX, topY + 68);
+
+      // --- KIRI BAWAH: Parameter Kalibrasi Lab ---
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 22px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`LIVE SAMPLE:  X ${vxStr} V   |   Y ${vyStr} V`, marginX, bottomY - 28);
+
+      ctx.fillStyle = '#777777';
+      ctx.font = '500 20px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText('GRATICULE: 10×10 DIV  •  COUPLING: DC  •  SCALE: 0.25 V/DIV', marginX, bottomY + 8);
+
+      // --- KANAN BAWAH: Siklus Fase & Progress Bar ---
+      const radVal = delta.toFixed(2);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 26px "SF Mono", "JetBrains Mono", "Consolas", monospace';
+      ctx.fillText(`PHASE ${radVal} / 6.28 RAD`, WIDTH - marginX, bottomY - 22);
+
+      const barW = 420;
+      const barH = 6;
+      const barX = WIDTH - marginX - barW;
+      const barY = bottomY - 2;
+
+      ctx.fillStyle = '#222222';
+      ctx.fillRect(barX, barY, barW, barH);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(barX, barY, barW * progress, barH);
+
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // 4. FUNGSI RENDER DETERMINISTIK & LOOP
+    // =========================================================================
+    function render(progress) {
+      // Latar Belakang Hitam Murni (#000000 - Luma Safe)
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+      const delta = progress * TWO_PI;
+      const beamT = progress * BEAM_CYCLES * TWO_PI;
+
+      drawOscilloscopeGraticule();
+      const head = drawLissajousCurve(delta, beamT);
+      drawChannelStrips(delta, beamT, head);
+      drawPhaseVectorDial(delta);
+    }
+
+    window.assetReady = true;
+
+    // Hook Global untuk Render Frame-by-Frame (Playwright / FFmpeg / Remotion)
+    window.renderFrame = function (frameIndex, totalFrames = TOTAL_FRAMES) {
+      const progress = (frameIndex % totalFrames) / totalFrames;
+      render(progress);
+    };
+
+    // Preview Real-Time 60 FPS di Browser
+    let startTime = null;
+    function animate(timestamp) {
+      if (!startTime) startTime = timestamp;
+      const elapsedSec = (timestamp - startTime) / 1000;
+      const progress = (elapsedSec % DURATION_SEC) / DURATION_SEC;
+
+      render(progress);
+      requestAnimationFrame(animate);
+    }
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

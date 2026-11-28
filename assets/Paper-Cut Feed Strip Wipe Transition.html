@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4K Paper-Cut Feed Strip Wipe Transition — Attention Economy Series</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background-color: #00FF00;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Logical 2K design space (16:9). Automatically scales backing store to 4K (3840x2160)
+  // when rendered/captured in a 4K viewport or 2x DPR context.
+  const LW = 2560;
+  const LH = 1440;
+  const LOOP_DURATION = 8.0; // seconds — 0-0.4s empty -> 4.0s 100% full-coverage cut -> 7.6-8.0s empty
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: Tactile Paper-Cut & Archival Collage Stack (Neo-Brutalist Editorial)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_PAPER  = '#F2EFE9'; // Warm Newsprint Paper
+  const COL_INK    = '#141414'; // Carbon Ink
+  const COL_ACCENT = '#E85D2A'; // Editorial Persimmon
+  const COL_GRAY   = '#C9C4B8'; // Warm Archival Gray
+
+  const FONT_MONO  = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
+
+  const STRIP_COUNT = 5;
+  const STRIP_W = LW / STRIP_COUNT; // 512px each
+  const STRIP_H = 1600;             // Oversized slightly (> 1440) for guaranteed full coverage & internal parallax
+
+  // 5 Alternating Vertical Feed Strips (center strip #2 is Editorial Persimmon hero)
+  const STRIPS = [
+    { idx: 0, dir: -1, fill: COL_GRAY,   accent: false, enterT: 0.72, exitT: 4.86, cards: ['bars', 'circle', 'grid']   },
+    { idx: 1, dir:  1, fill: COL_PAPER,  accent: false, enterT: 0.56, exitT: 4.70, cards: ['frame', 'grid', 'bars']    },
+    { idx: 2, dir: -1, fill: COL_ACCENT, accent: true,  enterT: 0.42, exitT: 4.54, cards: ['circle', 'frame', 'bars']  },
+    { idx: 3, dir:  1, fill: COL_PAPER,  accent: false, enterT: 0.58, exitT: 4.72, cards: ['grid', 'bars', 'circle']   },
+    { idx: 4, dir: -1, fill: COL_GRAY,   accent: false, enterT: 0.74, exitT: 4.88, cards: ['circle', 'frame', 'grid']  }
+  ];
+
+  const ENTER_DUR = 2.55; // All strips fully cover by t = 3.29s (well before t = 4.0s cut point)
+  const EXIT_DUR  = 2.55; // Last strip exits cleanly by t = 7.43s (< 7.6s)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function syncResolution(forceW, forceH) {
+    let targetW = LW;
+    let targetH = LH;
+    if (forceW && forceH) {
+      targetW = forceW;
+      targetH = forceH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const effW = Math.round((rect.width || window.innerWidth || LW) * dpr);
+      if (effW > LW) {
+        targetW = 3840;
+        targetH = 2160;
+      }
+    }
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    renderScale = canvas.width / LW;
+  }
+
+  syncResolution();
+  window.addEventListener('resize', () => syncResolution());
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Easing & Drawing Helpers (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function cubicBezier(p1x, p1y, p2x, p2y, x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const cx = 3 * p1x;
+    const bx = 3 * (p2x - p1x) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * p1y;
+    const by = 3 * (p2y - p1y) - cy;
+    const ay = 1 - cy - by;
+
+    let t = x;
+    for (let i = 0; i < 6; i++) {
+      const xt = ((ax * t + bx) * t + cx) * t - x;
+      const dx = (3 * ax * t + 2 * bx) * t + cx;
+      if (Math.abs(dx) < 1e-6) break;
+      t -= xt / dx;
+      t = clamp01(t);
+    }
+    return ((ay * t + by) * t + cy) * t;
+  }
+
+  // Brisk wipe-in ease-out (from animate skill)
+  function easeWipeIn(u) {
+    return cubicBezier(0.23, 1.0, 0.32, 1.0, u);
+  }
+
+  // Crisp accelerating wipe-out
+  function easeWipeOut(u) {
+    return cubicBezier(0.68, 0.0, 0.24, 1.0, u);
+  }
+
+  function drawBrutalistBox(x, y, w, h, fill, borderW = 4, shadowX = 0, shadowY = 0) {
+    if (shadowX !== 0 || shadowY !== 0) {
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(x + shadowX, y + shadowY, w, h);
+    }
+    ctx.fillStyle = fill;
+    ctx.fillRect(x, y, w, h);
+    if (borderW > 0) {
+      ctx.strokeStyle = COL_INK;
+      ctx.lineWidth = borderW;
+      ctx.strokeRect(x, y, w, h);
+    }
+  }
+
+  function drawTabularMono(text, x, y, size, color, align = 'left', weight = '700', charAdvance = 0.62) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.font = `${weight} ${size}px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const adv = size * charAdvance;
+    const totalW = text.length * adv;
+    let startX = x;
+    if (align === 'center') startX = x - totalW * 0.5 + adv * 0.5;
+    else if (align === 'left') startX = x + adv * 0.5;
+    else if (align === 'right') startX = x - totalW + adv * 0.5;
+
+    for (let i = 0; i < text.length; i++) {
+      ctx.fillText(text[i], startX + i * adv, y);
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Render a Single Giant Editorial Feed Strip (3 Stacked Cards per Strip)
+  // ---------------------------------------------------------------------------
+  function drawFeedStrip(strip, yTop, internalDrift) {
+    const x = strip.idx * STRIP_W;
+    // Bleed 2px horizontally on inner seams so zero green pixel ever leaks during full coverage
+    const bx = strip.idx === 0 ? x : x - 2;
+    const bw = strip.idx === 0 || strip.idx === STRIP_COUNT - 1 ? STRIP_W + 2 : STRIP_W + 4;
+
+    ctx.save();
+
+    // Solid strip backing paper + leading-edge Neo-Brutalist drop lip
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(bx, yTop + (strip.dir < 0 ? -18 : STRIP_H), bw, 18);
+
+    ctx.fillStyle = strip.fill;
+    ctx.fillRect(bx, yTop, bw, STRIP_H);
+
+    // Clip internal cards cleanly to the strip bounds
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bx, yTop, bw, STRIP_H);
+    ctx.clip();
+
+    const pad = 28;
+    const cardW = STRIP_W - pad * 2; // 456px
+    const cardH = 472;
+    const gap = 34;
+    const startY = yTop + 56 + internalDrift;
+
+    for (let c = 0; c < 3; c++) {
+      const cy = startY + c * (cardH + gap);
+      const cx = x + pad;
+      const kind = strip.cards[c];
+      const cardFill = strip.accent ? COL_PAPER : (c === 1 ? COL_PAPER : COL_GRAY);
+
+      drawBrutalistBox(cx, cy, cardW, cardH, cardFill, 4, 10, 10);
+
+      // Card top header strip
+      const headH = 44;
+      ctx.fillStyle = strip.accent && c === 1 ? COL_INK : (strip.accent ? COL_GRAY : (c === 1 ? COL_ACCENT : COL_PAPER));
+      ctx.fillRect(cx + 2, cy + 2, cardW - 4, headH - 2);
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(cx, cy + headH, cardW, 4);
+
+      const codeStr = `0${strip.idx + 1}.0${c + 1}`;
+      const headTextCol = strip.accent && c === 1 ? COL_PAPER : COL_INK;
+      drawTabularMono(`#${codeStr}`, cx + 18, cy + headH * 0.5 + 1, 18, headTextCol, 'left');
+      drawTabularMono(String(240 + strip.idx * 130 + c * 47).padStart(4, '0'), cx + cardW - 18, cy + headH * 0.5 + 1, 18, headTextCol, 'right');
+
+      // Card inner geometric art frame
+      const mx = cx + 22;
+      const my = cy + headH + 22;
+      const mw = cardW - 44;
+      const mh = 266;
+      drawBrutalistBox(mx, my, mw, mh, strip.accent ? COL_GRAY : COL_PAPER, 3.5);
+
+      const gcx = mx + mw * 0.5;
+      const gcy = my + mh * 0.5;
+
+      if (kind === 'circle') {
+        ctx.fillStyle = COL_INK;
+        ctx.beginPath();
+        ctx.arc(gcx, gcy, 84, 0, TAU);
+        ctx.fill();
+        ctx.fillStyle = strip.accent || c === 1 ? COL_ACCENT : COL_PAPER;
+        ctx.beginPath();
+        ctx.arc(gcx, gcy, 38, 0, TAU);
+        ctx.fill();
+      } else if (kind === 'bars') {
+        const vals = [0.42, 0.72, 0.55, 0.88, 0.64];
+        const bbw = 50;
+        const bgap = 18;
+        const bx0 = gcx - (vals.length * bbw + (vals.length - 1) * bgap) * 0.5;
+        const baseY = my + mh - 24;
+        for (let i = 0; i < vals.length; i++) {
+          const bh = (mh - 54) * vals[i];
+          drawBrutalistBox(bx0 + i * (bbw + bgap), baseY - bh, bbw, bh, i === 3 ? COL_ACCENT : COL_INK, 3, 4, 4);
+        }
+      } else if (kind === 'frame') {
+        ctx.fillStyle = COL_INK;
+        ctx.fillRect(mx + 2, my + 2, mw - 4, mh - 4);
+        for (let r = 0; r < 3; r++) {
+          ctx.strokeStyle = r === 0 ? COL_ACCENT : COL_PAPER;
+          ctx.lineWidth = r === 0 ? 4.5 : 2.5;
+          ctx.beginPath();
+          ctx.arc(gcx, gcy, 28 + r * 30, 0, TAU);
+          ctx.stroke();
+        }
+        ctx.fillStyle = COL_ACCENT;
+        ctx.beginPath();
+        ctx.moveTo(gcx + 15, gcy);
+        ctx.lineTo(gcx - 9, gcy - 13);
+        ctx.lineTo(gcx - 9, gcy + 13);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        drawBrutalistBox(mx + 20, my + 20, mw * 0.42, mh - 40, strip.accent ? COL_ACCENT : COL_INK, 3.5, 6, 6);
+        for (let r = 0; r < 3; r++) {
+          drawBrutalistBox(mx + mw * 0.42 + 36, my + 20 + r * 78, mw * 0.58 - 56, 62, COL_GRAY, 3, 4, 4);
+        }
+      }
+
+      // Abstract editorial placeholder copy bars below media
+      const ty = my + mh + 22;
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(mx, ty, mw * 0.72, 16);
+      ctx.fillStyle = COL_GRAY;
+      ctx.fillRect(mx, ty + 28, mw * 0.88, 11);
+      ctx.fillRect(mx, ty + 48, mw * 0.54, 11);
+    }
+
+    ctx.restore();
+
+    // Crisp vertical Neo-Brutalist divider lines along strip edges
+    ctx.strokeStyle = COL_INK;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(x, yTop, STRIP_W, STRIP_H);
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function (8.0s Seamless Wipe Loop)
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+    // Solid Chroma Key Background (#00FF00)
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // Subtle opposing internal drift during full-coverage hold window [3.0s .. 5.0s]
+    const holdDriftBase = Math.sin((t / LOOP_DURATION) * TAU) * 26;
+
+    // Draw outer strips first, center hero strip last for crisp overlap authority
+    const drawOrder = [STRIPS[0], STRIPS[4], STRIPS[1], STRIPS[3], STRIPS[2]];
+
+    for (const strip of drawOrder) {
+      // Offscreen start & exit positions with generous clearance
+      const yCovered = (LH - STRIP_H) * 0.5; // -80px -> covers [-80 .. 1520] (100% of 0..1440!)
+      const yOffStart = strip.dir < 0 ? LH + 40 : -STRIP_H - 40;
+      const yOffEnd   = strip.dir < 0 ? -STRIP_H - 40 : LH + 40;
+
+      if (t <= strip.enterT || t >= strip.exitT + EXIT_DUR) continue;
+
+      let yTop = yCovered;
+      if (t < strip.enterT + ENTER_DUR) {
+        const eu = easeWipeIn(clamp01((t - strip.enterT) / ENTER_DUR));
+        yTop = yOffStart + (yCovered - yOffStart) * eu;
+      } else if (t > strip.exitT) {
+        const xu = easeWipeOut(clamp01((t - strip.exitT) / EXIT_DUR));
+        yTop = yCovered + (yOffEnd - yCovered) * xu;
+      }
+
+      drawFeedStrip(strip, yTop, strip.dir * holdDriftBase);
+    }
+  }
+
+  // Deterministic hooks for external HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setRenderResolution = (w, h) => {
+    syncResolution(w, h);
+    render(0);
+  };
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(4.0); // Show exact 100% full-coverage cut frame calmly
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

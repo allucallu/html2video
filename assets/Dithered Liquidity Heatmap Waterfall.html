@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Dithered Liquidity Heatmap Waterfall — Thermal Dither Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Locked 4K Canvas Specification (3840x2160, Pure #000000 Screen/Luma Ready)
+  // ---------------------------------------------------------------------------
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 12.0; // seconds, deterministic seamless loop
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: 1-Bit Thermal Ticker & Dithered Ledger
+  const COL_BG      = '#000000'; // Pure Black (Screen / Add / Luma Matte)
+  const COL_IVORY   = '#F5F5F0'; // Crisp Ivory (1-bit dots & vector linework)
+  const COL_CRIMSON = '#FF3B30'; // Signal Crimson (liquidity sweeps / anomalies)
+
+  // Packed ABGR little-endian Uint32 colors for ultra-fast 1-bit ImageData render
+  const U32_BLACK   = 0xFF000000;
+  const U32_IVORY   = 0xFFF0F5F5; // #F5F5F0
+  const U32_CRIMSON = 0xFF303BFF; // #FF3B30
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  const FONT_MONO = '"JetBrains Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", monospace';
+
+  // ---------------------------------------------------------------------------
+  // 8x8 Ordered Bayer Dithering Matrix (Normalized 0..63)
+  // ---------------------------------------------------------------------------
+  const BAYER_8X8 = [
+    [ 0, 32,  8, 40,  2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44,  4, 36, 14, 46,  6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [ 3, 35, 11, 43,  1, 33,  9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47,  7, 39, 13, 45,  5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21]
+  ];
+
+  // ---------------------------------------------------------------------------
+  // Layout Geometry at 3840x2160 (Generous Safe Margins: 200px L/R, 140px T/B)
+  // ---------------------------------------------------------------------------
+  const FRAME_X = 200;
+  const FRAME_Y = 140;
+  const FRAME_W = 3440;
+  const FRAME_H = 1880;
+
+  const SPROCKET_W = 64;  // Left & Right thermal tractor-feed perforation rails
+  const HEADER_H   = 132;
+  const FOOTER_H   = 116;
+
+  const BODY_X = FRAME_X + SPROCKET_W;
+  const BODY_Y = FRAME_Y + HEADER_H;
+  const BODY_W = FRAME_W - SPROCKET_W * 2; // 3312
+  const BODY_H = FRAME_H - HEADER_H - FOOTER_H; // 1632
+
+  const RAIL_R_W = 240; // Right-side live readout & datum telemetry column
+  const MAP_X = BODY_X;
+  const MAP_Y = BODY_Y;
+  const MAP_W = BODY_W - RAIL_R_W; // 3072 (exact multiple of 8: 384 * 8)
+  const MAP_H = BODY_H;            // 1632 (exact multiple of 8: 204 * 8)
+
+  // Offscreen 1-Bit Dither Bitmap (384 x 204 scaled up 8x -> razor-sharp 8x8px dots at 4K)
+  const PIX_SCALE = 8;
+  const BIT_W = MAP_W / PIX_SCALE; // 384
+  const BIT_H = MAP_H / PIX_SCALE; // 204
+
+  const bitCanvas = document.createElement('canvas');
+  bitCanvas.width = BIT_W;
+  bitCanvas.height = BIT_H;
+  const bitCtx = bitCanvas.getContext('2d', { alpha: false });
+  const imgData = bitCtx.createImageData(BIT_W, BIT_H);
+  const imgU32 = new Uint32Array(imgData.data.buffer);
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Periodic Market Microstructure Field (100% Seamless over v in [0,1))
+  // ---------------------------------------------------------------------------
+  // Mid-price path u = evalMidPrice(v) in [0.22 .. 0.78] (periodic in v with period 1.0)
+  function evalMidPrice(v) {
+    const a = v * TAU;
+    return 0.50
+      + 0.135 * Math.sin(a + 0.4)
+      + 0.068 * Math.sin(2 * a - 1.1)
+      + 0.036 * Math.cos(3 * a + 0.7)
+      - 0.022 * Math.sin(5 * a - 0.3);
+  }
+
+  // 4 Deterministic Signal Crimson Liquidity Sweep Events per 12s Vertical Cycle
+  // Positioned right along the mid-price trajectory where it punches a liquidity wall
+  const SWEEPS = [
+    { v0: 0.12, side:  1, code: 'SWP-01', lot: '94', radiusU: 0.048, radiusV: 0.034 },
+    { v0: 0.37, side: -1, code: 'SWP-02', lot: '88', radiusU: 0.044, radiusV: 0.030 },
+    { v0: 0.64, side:  1, code: 'SWP-03', lot: '96', radiusU: 0.052, radiusV: 0.036 },
+    { v0: 0.88, side: -1, code: 'SWP-04', lot: '82', radiusU: 0.042, radiusV: 0.028 }
+  ];
+
+  // Resting limit-order liquidity walls (periodic horizontal bands in u, modulated in v)
+  const WALLS = [
+    { uBase: 0.16, uDrift: 0.028, freq: 1, ph: 0.2, width: 0.055, str: 0.82 },
+    { uBase: 0.31, uDrift: 0.032, freq: 2, ph: 1.5, width: 0.044, str: 0.72 },
+    { uBase: 0.69, uDrift: 0.034, freq: 2, ph: 4.1, width: 0.046, str: 0.76 },
+    { uBase: 0.84, uDrift: 0.026, freq: 1, ph: 2.8, width: 0.058, str: 0.85 }
+  ];
+
+  function wrapDist01(a, b) {
+    let d = Math.abs(a - b) % 1.0;
+    return d > 0.5 ? 1.0 - d : d;
+  }
+
+  // Evaluate 1-bit liquidity density in [0..1] and crimson sweep intensity in [0..1]
+  function renderDitherBitmap(scrollV) {
+    // Precompute mid-price & wall centers for every scanline y (0..BIT_H-1)
+    const midArr = new Float32Array(BIT_H);
+    const wallU0 = new Float32Array(BIT_H);
+    const wallU1 = new Float32Array(BIT_H);
+    const wallU2 = new Float32Array(BIT_H);
+    const wallU3 = new Float32Array(BIT_H);
+
+    for (let y = 0; y < BIT_H; y++) {
+      // Scrolling upward: vWorld increases downward + scrollV
+      const v = (y / BIT_H + scrollV) % 1.0;
+      const va = v * TAU;
+      midArr[y] = evalMidPrice(v);
+      wallU0[y] = WALLS[0].uBase + WALLS[0].uDrift * Math.sin(va * WALLS[0].freq + WALLS[0].ph);
+      wallU1[y] = WALLS[1].uBase + WALLS[1].uDrift * Math.sin(va * WALLS[1].freq + WALLS[1].ph);
+      wallU2[y] = WALLS[2].uBase + WALLS[2].uDrift * Math.sin(va * WALLS[2].freq + WALLS[2].ph);
+      wallU3[y] = WALLS[3].uBase + WALLS[3].uDrift * Math.sin(va * WALLS[3].freq + WALLS[3].ph);
+    }
+
+    // Precompute sweep screen-space centers in (u, vWorld)
+    const sweepU = SWEEPS.map((s) => evalMidPrice(s.v0) + s.side * 0.014);
+
+    // Fill 384 x 204 1-bit Bayer bitmap
+    for (let y = 0; y < BIT_H; y++) {
+      const v = (y / BIT_H + scrollV) % 1.0;
+      const va = v * TAU;
+      const bayerRow = BAYER_8X8[y & 7];
+      const rowOffset = y * BIT_W;
+
+      const midU = midArr[y];
+      const w0 = wallU0[y];
+      const w1 = wallU1[y];
+      const w2 = wallU2[y];
+      const w3 = wallU3[y];
+
+      // Subtle periodic horizontal print-head band modulation
+      const bandPulse = 0.06 * Math.sin(va * 6) + 0.04 * Math.cos(va * 10);
+
+      for (let x = 0; x < BIT_W; x++) {
+        const u = x / BIT_W;
+
+        // 1. Resting liquidity walls (Gaussian ridges parallel to price axis)
+        let d = 0.03; // minimal crisp stipple floor
+        const d0 = (u - w0) / WALLS[0].width;
+        const d1 = (u - w1) / WALLS[1].width;
+        const d2 = (u - w2) / WALLS[2].width;
+        const d3 = (u - w3) / WALLS[3].width;
+
+        d += WALLS[0].str * Math.exp(-d0 * d0 * 0.9);
+        d += WALLS[1].str * Math.exp(-d1 * d1 * 1.1) * (0.75 + 0.25 * Math.sin(va * 3 + 0.6));
+        d += WALLS[2].str * Math.exp(-d2 * d2 * 1.1) * (0.75 + 0.25 * Math.cos(va * 4 - 0.5));
+        d += WALLS[3].str * Math.exp(-d3 * d3 * 0.9);
+
+        // 2. Book depth flanks hugging both sides of the mid-price corridor
+        const distMid = Math.abs(u - midU);
+        const flank = Math.exp(-Math.pow((distMid - 0.085) / 0.048, 2)) * 0.52;
+        d += flank;
+
+        // 3. Organic periodic micro-order clusters (100% periodic in va)
+        const ripple = 0.14 * Math.sin(u * 26 + va * 2) * Math.cos(u * 14 - va * 3);
+        d += ripple + bandPulse;
+
+        // Carve crisp dark spread corridor immediately around mid-price so line stays legible
+        if (distMid < 0.026) {
+          d *= (distMid / 0.026) * 0.28;
+        }
+
+        // Quantize density to 8 discrete thermal dither levels (0..7)
+        const clamped = d < 0 ? 0 : (d > 0.94 ? 0.94 : d);
+        const quant = Math.floor(clamped * 8) / 8;
+        const thresh = (bayerRow[x & 7] + 0.5) / 64;
+
+        // 4. Check Signal Crimson Liquidity Sweep bursts
+        let isCrimson = false;
+        for (let s = 0; s < SWEEPS.length; s++) {
+          const sw = SWEEPS[s];
+          const dv = wrapDist01(v, sw.v0) / sw.radiusV;
+          if (dv < 1.35) {
+            const du = (u - sweepU[s]) / sw.radiusU;
+            const r2 = du * du + dv * dv;
+            if (r2 < 1.25) {
+              const burst = Math.exp(-r2 * 1.45);
+              if (burst > thresh) {
+                isCrimson = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (isCrimson) {
+          imgU32[rowOffset + x] = U32_CRIMSON;
+        } else {
+          imgU32[rowOffset + x] = (quant > thresh) ? U32_IVORY : U32_BLACK;
+        }
+      }
+    }
+
+    bitCtx.putImageData(imgData, 0, 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drawing Helpers (Crisp 1-Bit Thermal Printer & Dithered Ledger Craft)
+  // ---------------------------------------------------------------------------
+  function drawDashedLine(x1, y1, x2, y2, dash, gap, color, lw) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.setLineDash([dash, gap]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSprocketRails(scrollV) {
+    // 20 exact sprocket pitches per 1632px height -> pitch = 81.6px -> 100% seamless loop
+    const numHoles = 20;
+    const pitch = BODY_H / numHoles;
+    const offsetPx = (scrollV * BODY_H) % pitch;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(FRAME_X, BODY_Y, FRAME_W, BODY_H);
+    ctx.clip();
+
+    const holeW = 24;
+    const holeH = 32;
+    const leftX  = FRAME_X + (SPROCKET_W - holeW) * 0.5;
+    const rightX = FRAME_X + FRAME_W - SPROCKET_W + (SPROCKET_W - holeW) * 0.5;
+
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 3;
+
+    for (let k = -1; k <= numHoles + 1; k++) {
+      const hy = Math.round(BODY_Y + k * pitch - offsetPx);
+      // Left & Right thermal tractor-feed sprocket perforations
+      ctx.strokeRect(leftX, hy, holeW, holeH);
+      ctx.strokeRect(rightX, hy, holeW, holeH);
+
+      // Tiny inner registration dot every 4th hole
+      if (((k % 4) + 4) % 4 === 0) {
+        ctx.fillStyle = COL_IVORY;
+        ctx.fillRect(leftX + 9, hy + 13, 6, 6);
+        ctx.fillRect(rightX + 9, hy + 13, 6, 6);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawSteppedMidPriceLine(scrollV) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(MAP_X, MAP_Y, MAP_W, MAP_H);
+    ctx.clip();
+
+    // Sample 68 discrete horizontal-stepped price ticks down the waterfall
+    const STEPS = 68;
+    const stepH = MAP_H / STEPS;
+
+    function traceSteppedPath() {
+      ctx.beginPath();
+      for (let i = 0; i <= STEPS; i++) {
+        const py = MAP_Y + i * stepH;
+        const v = ((i / STEPS) + scrollV) % 1.0;
+        const px = Math.round(MAP_X + evalMidPrice(v) * MAP_W);
+        if (i === 0) {
+          ctx.moveTo(px, py);
+        } else {
+          const prevY = MAP_Y + (i - 1) * stepH;
+          const midY = (prevY + py) * 0.5;
+          ctx.lineTo(px, midY);
+          ctx.lineTo(px, py);
+        }
+      }
+    }
+
+    // Crisp #000000 cutout halo underneath so 1-bit ivory trace never merges into dither
+    traceSteppedPath();
+    ctx.strokeStyle = COL_BG;
+    ctx.lineWidth = 18;
+    ctx.lineJoin = 'miter';
+    ctx.stroke();
+
+    // Main Crisp Ivory stepped price trace
+    traceSteppedPath();
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawSweepAnnotations(scrollV) {
+    const datumY = MAP_Y + MAP_H * 0.5;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(MAP_X, MAP_Y, MAP_W + RAIL_R_W, MAP_H);
+    ctx.clip();
+
+    for (let s = 0; s < SWEEPS.length; s++) {
+      const sw = SWEEPS[s];
+      // Screen y position of this sweep (wrapping cleanly 0..MAP_H as scrollV increases)
+      let screenV = (sw.v0 - scrollV) % 1.0;
+      if (screenV < 0) screenV += 1.0;
+
+      const sy = Math.round(MAP_Y + screenV * MAP_H);
+      const su = evalMidPrice(sw.v0) + sw.side * 0.014;
+      const sx = Math.round(MAP_X + su * MAP_W);
+
+      // Proximity pulse when sweep crosses the central horizontal datum scanline
+      const distDatum = Math.abs(sy - datumY) / (MAP_H * 0.14);
+      const pulse = distDatum < 1 ? Math.cos(distDatum * Math.PI * 0.5) : 0;
+
+      // 1. Target Crosshair Box in Signal Crimson
+      const boxR = Math.round(32 + pulse * 14);
+      ctx.strokeStyle = COL_CRIMSON;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(sx - boxR, sy - boxR, boxR * 2, boxR * 2);
+
+      // Center solid crimson pixel
+      ctx.fillStyle = COL_CRIMSON;
+      ctx.fillRect(sx - 6, sy - 6, 12, 12);
+
+      // 2. Dashed projection line to right telemetry rail
+      drawDashedLine(sx + boxR + 8, sy, MAP_X + MAP_W + 18, sy, 12, 10, COL_CRIMSON, 3);
+
+      // 3. Crisp 1-Bit Sweep Tag on Right Rail
+      const tagX = MAP_X + MAP_W + 20;
+      const tagW = RAIL_R_W - 40;
+      const tagH = 54;
+      const tagY = sy - tagH * 0.5;
+
+      ctx.fillStyle = pulse > 0.35 ? COL_CRIMSON : COL_BG;
+      ctx.fillRect(tagX, tagY, tagW, tagH);
+      ctx.strokeStyle = COL_CRIMSON;
+      ctx.lineWidth = 3.5;
+      ctx.strokeRect(tagX, tagY, tagW, tagH);
+
+      ctx.font = `700 24px ${FONT_MONO}`;
+      ctx.fillStyle = pulse > 0.35 ? COL_IVORY : COL_CRIMSON;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${sw.code}`, tagX + tagW * 0.5, sy + 2);
+    }
+
+    ctx.restore();
+  }
+
+  function drawDatumScanlineAndRail(scrollV) {
+    const datumY = Math.round(MAP_Y + MAP_H * 0.5);
+    const vDatum = (0.5 + scrollV) % 1.0;
+    const midU = evalMidPrice(vDatum);
+    const midX = Math.round(MAP_X + midU * MAP_W);
+
+    // Horizontal dashed datum scanline across entire waterfall
+    drawDashedLine(MAP_X, datumY, MAP_X + MAP_W, datumY, 18, 12, COL_IVORY, 3);
+
+    // Intersection square reticle on stepped mid-price at datumY
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(midX - 18, datumY - 18, 36, 36);
+    ctx.strokeStyle = COL_CRIMSON;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(midX - 18, datumY - 18, 36, 36);
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillRect(midX - 5, datumY - 5, 10, 10);
+
+    // Left & Right datum edge vernier brackets
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.fillRect(MAP_X, datumY - 14, 14, 28);
+    ctx.fillRect(MAP_X + MAP_W - 14, datumY - 14, 14, 28);
+
+    // Right Telemetry Rail: Live Quantized Mid-Price Readout Box at Datum
+    const rx = MAP_X + MAP_W + 20;
+    const rw = RAIL_R_W - 40;
+    const rh = 112;
+    const ry = datumY - rh * 0.5;
+
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(rx, ry, rw, rh);
+
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('DATUM', rx + rw * 0.5, ry + 32);
+
+    // Deterministic quantized tabular price readout (e.g. 418.64)
+    const priceVal = 416.00 + midU * 6.00;
+    const quantPrice = (Math.round(priceVal * 50) / 50).toFixed(2);
+    ctx.font = `700 34px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText(quantPrice, rx + rw * 0.5, ry + 76);
+
+    // Vertical tick marks along right rail boundary
+    const numTicks = 32;
+    for (let k = 0; k <= numTicks; k++) {
+      const ty = Math.round(MAP_Y + (k / numTicks) * MAP_H);
+      const isMaj = (k % 4 === 0);
+      ctx.strokeStyle = COL_IVORY;
+      ctx.lineWidth = isMaj ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(MAP_X + MAP_W, ty);
+      ctx.lineTo(MAP_X + MAP_W + (isMaj ? 16 : 8), ty);
+      ctx.stroke();
+    }
+  }
+
+  function drawHeaderAndFooter(scrollV) {
+    // --- TOP HEADER ---
+    const hy = FRAME_Y;
+    ctx.font = `700 36px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('LIQ-HMAP // 01', BODY_X + 24, hy + 50);
+
+    ctx.font = `700 22px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.fillText('1-BIT BAYER ORDER-FLOW WATERFALL', BODY_X + 24, hy + 94);
+
+    // Right 1-Bit Dither Density Swatch Legend (D1..D5 + SWP Crimson)
+    const swSize = 44;
+    const swGap  = 16;
+    const numSw  = 6;
+    const swStartX = BODY_X + BODY_W - 24 - (numSw * swSize + (numSw - 1) * swGap);
+    const swY = hy + (HEADER_H - swSize) * 0.5;
+    const levels = [0.18, 0.36, 0.54, 0.74, 0.94];
+
+    for (let s = 0; s < numSw; s++) {
+      const sx = swStartX + s * (swSize + swGap);
+      const isCrimson = (s === numSw - 1);
+
+      // Draw crisp 1-bit dithered swatch directly using Bayer 4x4 grid
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(sx, swY, swSize, swSize);
+
+      const dot = 4;
+      const cols = Math.floor(swSize / dot);
+      ctx.fillStyle = isCrimson ? COL_CRIMSON : COL_IVORY;
+      const dens = isCrimson ? 0.72 : levels[s];
+      for (let py = 0; py < cols; py++) {
+        for (let px = 0; px < cols; px++) {
+          const th = (BAYER_8X8[py & 7][px & 7] + 0.5) / 64;
+          if (dens > th) {
+            ctx.fillRect(sx + px * dot, swY + py * dot, dot, dot);
+          }
+        }
+      }
+
+      ctx.strokeStyle = isCrimson ? COL_CRIMSON : COL_IVORY;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(sx, swY, swSize, swSize);
+    }
+
+    // --- BOTTOM FOOTER (Price-Offset Axis & Synchronized Phase Pip) ---
+    const fy = BODY_Y + BODY_H;
+    const axisMarks = [
+      { f: 0.00, lbl: '-40' },
+      { f: 0.25, lbl: '-20' },
+      { f: 0.50, lbl: '00'  },
+      { f: 0.75, lbl: '+20' },
+      { f: 1.00, lbl: '+40' }
+    ];
+
+    for (let m = 0; m < axisMarks.length; m++) {
+      const am = axisMarks[m];
+      const ax = Math.round(MAP_X + am.f * MAP_W);
+      const isZero = (am.f === 0.50);
+
+      ctx.strokeStyle = isZero ? COL_CRIMSON : COL_IVORY;
+      ctx.lineWidth = isZero ? 4 : 3;
+      ctx.beginPath();
+      ctx.moveTo(ax, fy);
+      ctx.lineTo(ax, fy + 24);
+      ctx.stroke();
+
+      ctx.font = `700 24px ${FONT_MONO}`;
+      ctx.fillStyle = isZero ? COL_CRIMSON : COL_IVORY;
+      ctx.textAlign = am.f === 0 ? 'left' : (am.f === 1 ? 'right' : 'center');
+      ctx.textBaseline = 'top';
+      ctx.fillText(am.lbl, ax + (am.f === 0 ? 6 : (am.f === 1 ? -6 : 0)), fy + 34);
+    }
+
+    // Traveling 1-bit Crimson phase indicator along bottom rail (1 full sweep/12s)
+    const pipX = Math.round(MAP_X + scrollV * MAP_W);
+    ctx.fillStyle = COL_CRIMSON;
+    ctx.fillRect(pipX - 10, fy + 82, 20, 14);
+
+    // Right serial stamp
+    ctx.font = `700 24px ${FONT_MONO}`;
+    ctx.fillStyle = COL_IVORY;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TDL-01', MAP_X + MAP_W + RAIL_R_W * 0.5, fy + FOOTER_H * 0.5 + 2);
+
+    // --- OUTER THERMAL LEDGER FRAME & STRUCTURAL RULES ---
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(FRAME_X, FRAME_Y, FRAME_W, FRAME_H);
+
+    // Inner vertical sprocket separators (dashed thermal perforation line)
+    drawDashedLine(BODY_X, FRAME_Y, BODY_X, FRAME_Y + FRAME_H, 14, 10, COL_IVORY, 3);
+    drawDashedLine(BODY_X + BODY_W, FRAME_Y, BODY_X + BODY_W, FRAME_Y + FRAME_H, 14, 10, COL_IVORY, 3);
+
+    // Solid horizontal header & footer rules + right rail separator
+    ctx.strokeStyle = COL_IVORY;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(BODY_X, BODY_Y); ctx.lineTo(BODY_X + BODY_W, BODY_Y);
+    ctx.moveTo(BODY_X, fy);     ctx.lineTo(BODY_X + BODY_W, fy);
+    ctx.moveTo(MAP_X + MAP_W, BODY_Y); ctx.lineTo(MAP_X + MAP_W, fy + FOOTER_H);
+    ctx.stroke();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+    // Quantized thermal stepper motor feel (24 crisp steps/sec = 288 exact steps/12s)
+    const totalSteps = 288;
+    const stepIdx = Math.floor((t / LOOP_DURATION) * totalSteps) % totalSteps;
+    const scrollV = stepIdx / totalSteps; // 0 .. <1, exact 1.0 vertical period per loop
+
+    // 1. Solid Pure Black Background (#000000 for Screen / Add / Luma Matte)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Render 1-Bit Bayer Dithered Liquidity Heatmap & Blit Nearest-Neighbor 8x to 4K
+    renderDitherBitmap(scrollV);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(bitCanvas, MAP_X, MAP_Y, MAP_W, MAP_H);
+
+    // 3. Stepped Mid-Price Trace, Crimson Liquidity Sweeps & Datum Scanline (Datum plaque always cleanly on top)
+    drawSteppedMidPriceLine(scrollV);
+    drawSweepAnnotations(scrollV);
+    drawDatumScanlineAndRail(scrollV);
+
+    // 4. Scrolling Tractor-Feed Sprocket Holes, Header, Footer & Thermal Ledger Frame
+    drawSprocketRails(scrollV);
+    drawHeaderAndFooter(scrollV);
+  }
+
+  // Expose deterministic hooks for HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const params = new URLSearchParams(window.location.search);
+  const fixedT = params.get('t');
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  if (fixedT !== null && !Number.isNaN(parseFloat(fixedT))) {
+    render(parseFloat(fixedT));
+  } else if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

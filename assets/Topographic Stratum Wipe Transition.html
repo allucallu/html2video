@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>4K Topographic Stratum Wipe Transition — Cartography Series</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="3840" height="2160"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 3840;
+  const H = 2160;
+  const LOOP_DURATION = 8.0; // seconds (0..0.45s clean green, 4.0s 100% full coverage, 7.55..8.0s clean green)
+  const TAU = Math.PI * 2;
+
+  // Locked Palette (2.5D Isometric Dithered Survey Print)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_INK    = '#111111'; // Hitam Tinta
+  const COL_PAPER  = '#F5F2EB'; // Putih Kertas Gading
+  const COL_ACCENT = '#FF3B1D'; // Merah Sinyal (Vermilion)
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  // Diagonal Isometric Sweep Coordinate Frame (bottom-left -> top-right)
+  const CX = W * 0.5;
+  const CY = H * 0.5;
+  const SWEEP_ANGLE = Math.atan2(H, W); // ~29.36 deg (matches 16:9 diagonal & isometric feel)
+  const COS_A = Math.cos(SWEEP_ANGLE);
+  const SIN_A = Math.sin(SWEEP_ANGLE);
+
+  // Convert (s = sweep progress, p = perpendicular ridge coord) to 4K canvas (x, y)
+  function spToXY(s, p) {
+    return {
+      x: CX + s * COS_A + p * SIN_A,
+      y: CY - s * SIN_A + p * COS_A
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Easing Functions (Asymmetric Easing + Parallax Follow-Through)
+  // ---------------------------------------------------------------------------
+  function clamp01(x) {
+    return x < 0 ? 0 : (x > 1 ? 1 : x);
+  }
+
+  // Asymmetric wipe-in: fast energetic sweep entry, crisp deliberate deceleration
+  function easeWipeIn(t) {
+    const x = clamp01(t);
+    const fast = 1 - Math.pow(1 - x, 3.6);
+    const smooth = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    return fast * 0.72 + smooth * 0.28;
+  }
+
+  // Asymmetric wipe-out: smooth weighted launch, brisk crisp clear-off
+  function easeWipeOut(t) {
+    const x = clamp01(t);
+    const expoOut = 1 - Math.pow(1 - x, 2.8);
+    const cubicInOut = x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    return cubicInOut * 0.65 + expoOut * 0.35;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1-Bit Ordered Bayer Dithering Patterns (4x4 matrix, 4px crisp dots for 4K)
+  // ---------------------------------------------------------------------------
+  const BAYER_4X4 = [
+    [ 0,  8,  2, 10],
+    [12,  4, 14,  6],
+    [ 3, 11,  1,  9],
+    [15,  7, 13,  5]
+  ];
+
+  const DITHER_THRESHOLDS = [2, 3, 5, 7, 9, 11, 13];
+  const ditherPatterns = DITHER_THRESHOLDS.map((thresh) => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_INK;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < thresh) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  });
+
+  const accentDitherPattern = (() => {
+    const dotSize = 4;
+    const tile = document.createElement('canvas');
+    tile.width = 4 * dotSize;
+    tile.height = 4 * dotSize;
+    const tctx = tile.getContext('2d');
+    tctx.fillStyle = COL_PAPER;
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = COL_ACCENT;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        if (BAYER_4X4[y][x] < 7) {
+          tctx.fillRect(x * dotSize, y * dotSize, dotSize, dotSize);
+        }
+      }
+    }
+    return ctx.createPattern(tile, 'repeat');
+  })();
+
+  // ---------------------------------------------------------------------------
+  // 7 Topographic Stratum Layers (Parallax, Stagger, Organic Harmonic Contours)
+  // ---------------------------------------------------------------------------
+  const STRATA = [
+    // Layer 0: Full-coverage base topographic survey sheet (guarantees 100% cut frame at t=4.0s)
+    {
+      idx: 0,
+      inDelay: 0.45, inDur: 2.35,
+      outDelay: 5.10, outDur: 2.40,
+      sHoldHead: 2780, sHoldTail: -2780, // Exceeds +/-2203 canvas corners -> 100% opaque coverage
+      wallDrop: 120,
+      ditherIdx: 5,
+      fillCol: COL_PAPER,
+      strokeCol: COL_INK,
+      strokeW: 5.5,
+      seed: 0.4,
+      amp: 145,
+      hasGrid: true,
+      label: null
+    },
+    // Layer 1: Broad lower foothill stratum
+    {
+      idx: 1,
+      inDelay: 0.62, inDur: 2.38,
+      outDelay: 4.90, outDur: 2.35,
+      sHoldHead: 1760, sHoldTail: -1800,
+      wallDrop: 112,
+      ditherIdx: 4,
+      fillCol: COL_PAPER,
+      strokeCol: COL_INK,
+      strokeW: 4.5,
+      seed: 1.5,
+      amp: 165,
+      hasGrid: false,
+      label: '0800M'
+    },
+    // Layer 2: Mid-lower terrace
+    {
+      idx: 2,
+      inDelay: 0.78, inDur: 2.40,
+      outDelay: 4.70, outDur: 2.30,
+      sHoldHead: 1320, sHoldTail: -1360,
+      wallDrop: 106,
+      ditherIdx: 6,
+      fillCol: COL_PAPER,
+      strokeCol: COL_INK,
+      strokeW: 4.0,
+      seed: 2.7,
+      amp: 155,
+      hasGrid: false,
+      label: null
+    },
+    // Layer 3: Mid elevation ridge
+    {
+      idx: 3,
+      inDelay: 0.94, inDur: 2.42,
+      outDelay: 4.52, outDur: 2.25,
+      sHoldHead: 920, sHoldTail: -960,
+      wallDrop: 102,
+      ditherIdx: 3,
+      fillCol: COL_PAPER,
+      strokeCol: COL_INK,
+      strokeW: 4.5,
+      seed: 3.9,
+      amp: 175,
+      hasGrid: false,
+      label: '1600M'
+    },
+    // Layer 4: Upper alpine terrace
+    {
+      idx: 4,
+      inDelay: 1.10, inDur: 2.44,
+      outDelay: 4.35, outDur: 2.20,
+      sHoldHead: 560, sHoldTail: -600,
+      wallDrop: 98,
+      ditherIdx: 5,
+      fillCol: COL_PAPER,
+      strokeCol: COL_INK,
+      strokeW: 4.0,
+      seed: 5.1,
+      amp: 160,
+      hasGrid: false,
+      label: null
+    },
+    // Layer 5: High ridge shelf
+    {
+      idx: 5,
+      inDelay: 1.26, inDur: 2.46,
+      outDelay: 4.18, outDur: 2.15,
+      sHoldHead: 290, sHoldTail: -330,
+      wallDrop: 92,
+      ditherIdx: 6,
+      fillCol: COL_PAPER,
+      strokeCol: COL_INK,
+      strokeW: 4.8,
+      seed: 6.3,
+      amp: 140,
+      hasGrid: false,
+      label: '2400M'
+    },
+    // Layer 6: Summit Signal Vermilion (#FF3B1D) Crest Ribbon
+    {
+      idx: 6,
+      inDelay: 1.42, inDur: 2.44,
+      outDelay: 4.04, outDur: 2.10,
+      sHoldHead: 125, sHoldTail: -125,
+      wallDrop: 88,
+      ditherIdx: -1, // Uses Vermilion accent dither wall!
+      fillCol: COL_ACCENT,
+      strokeCol: COL_INK,
+      strokeW: 5.2,
+      seed: 7.5,
+      amp: 120,
+      hasGrid: false,
+      label: null
+    }
+  ];
+
+  // Deterministic organic topographic contour wave (100% periodic / smooth, zero Math.random)
+  function contourOffset(p, seed, amp, phaseShift) {
+    const u = p / 950;
+    return amp * (
+      0.52 * Math.sin(u * 2.1 + seed + phaseShift) +
+      0.30 * Math.cos(u * 3.7 - seed * 1.4 - phaseShift * 0.5) +
+      0.18 * Math.sin(u * 5.9 + seed * 2.3)
+    );
+  }
+
+  // Draw crisp isometric survey grid clipped inside base Layer 0
+  function drawBaseSurveyGrid() {
+    const STEP = 180;
+    ctx.strokeStyle = COL_INK;
+
+    // Two orthogonal sets of isometric-angled grid lines across the full 4K sheet
+    for (let s = -2600; s <= 2600; s += STEP) {
+      const isMajor = (Math.abs(s) % (STEP * 2) === 0);
+      const a = spToXY(s, -2400);
+      const b = spToXY(s,  2400);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.lineWidth = isMajor ? 2.2 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.30 : 0.14;
+      ctx.stroke();
+    }
+    for (let p = -2400; p <= 2400; p += STEP) {
+      const isMajor = (Math.abs(p) % (STEP * 2) === 0);
+      const a = spToXY(-2600, p);
+      const b = spToXY( 2600, p);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.lineWidth = isMajor ? 2.2 : 1.0;
+      ctx.globalAlpha = isMajor ? 0.30 : 0.14;
+      ctx.stroke();
+    }
+
+    // Crisp '+' survey crosshairs at major intersections
+    ctx.globalAlpha = 0.65;
+    ctx.lineWidth = 2.4;
+    for (let s = -2160; s <= 2160; s += STEP * 2) {
+      for (let p = -2160; p <= 2160; p += STEP * 2) {
+        const pt = spToXY(s, p);
+        ctx.beginPath();
+        ctx.moveTo(pt.x - 11, pt.y);
+        ctx.lineTo(pt.x + 11, pt.y);
+        ctx.moveTo(pt.x, pt.y - 11);
+        ctx.lineTo(pt.x, pt.y + 11);
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  // Draw one 2.5D topographic stratum band with 1-bit dithered vertical cliff walls
+  function drawStratum(st, t) {
+    const OFF_LEFT  = -2850;
+    const OFF_RIGHT =  2850;
+
+    // 1. Compute head (leading edge) & tail (trailing edge) along sweep axis s
+    const inProg  = easeWipeIn((t - st.inDelay) / st.inDur);
+    const outProg = easeWipeOut((t - st.outDelay) / st.outDur);
+
+    // Head sweeps from OFF_LEFT -> sHoldHead during wipe-in, then continues sHoldHead -> OFF_RIGHT during wipe-out
+    // Tail enters from OFF_LEFT -> sHoldTail during wipe-in (so upper layers form distinct sculpted bands!),
+    // then sweeps sHoldTail -> OFF_RIGHT during wipe-out!
+    const headS = OFF_LEFT + inProg * (st.sHoldHead - OFF_LEFT) + outProg * (OFF_RIGHT - st.sHoldHead);
+    const tailS = OFF_LEFT + inProg * (st.sHoldTail - OFF_LEFT) + outProg * (OFF_RIGHT - st.sHoldTail);
+
+    // Skip if completely off-screen or zero thickness
+    if (headS <= OFF_LEFT + 20 || tailS >= OFF_RIGHT - 20 || headS <= tailS + 4) return;
+
+    // Subtle harmonic drift along contour as it sweeps (periodic over 8s)
+    const waveDrift = 0.35 * Math.sin((t / LOOP_DURATION) * TAU + st.idx * 0.6);
+
+    const P_MIN = -2350;
+    const P_MAX =  2350;
+    const STEPS = 110;
+
+    const headPts = new Array(STEPS + 1);
+    const tailPts = new Array(STEPS + 1);
+
+    for (let i = 0; i <= STEPS; i++) {
+      const p = P_MIN + (i / STEPS) * (P_MAX - P_MIN);
+      const offH = contourOffset(p, st.seed, st.amp, waveDrift);
+      const offT = contourOffset(p, st.seed + 3.1, st.amp * 0.92, -waveDrift);
+      const sH = headS + offH;
+      const sT = Math.min(sH - 6, tailS + offT);
+      headPts[i] = spToXY(sH, p);
+      tailPts[i] = spToXY(sT, p);
+    }
+
+    const wallFill = (st.ditherIdx === -1) ? accentDitherPattern : ditherPatterns[st.ditherIdx];
+    const drop = st.wallDrop;
+    // Extrude 2.5D dithered cliff wall diagonally downward-left (perpendicular to ridge) for bold sculptural thickness
+    const tailDx = -drop * COS_A * 0.92;
+    const tailDy =  drop * (SIN_A * 0.92 + 0.38);
+    const leadDx =  drop * COS_A * 0.62;
+    const leadDy = -drop * SIN_A * 0.62 + drop * 0.25;
+
+    // 2. Draw bold 2.5D dithered cliff wall along the trailing/bottom-facing edge
+    ctx.beginPath();
+    ctx.moveTo(tailPts[0].x, tailPts[0].y);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(tailPts[i].x, tailPts[i].y);
+    for (let i = STEPS; i >= 0; i--) ctx.lineTo(tailPts[i].x + tailDx, tailPts[i].y + tailDy);
+    ctx.closePath();
+    ctx.fillStyle = wallFill;
+    ctx.fill();
+
+    // Bottom silhouette stroke of the trailing cliff wall
+    ctx.beginPath();
+    ctx.moveTo(tailPts[0].x + tailDx, tailPts[0].y + tailDy);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(tailPts[i].x + tailDx, tailPts[i].y + tailDy);
+    ctx.lineWidth = st.strokeW * 0.85;
+    ctx.strokeStyle = COL_INK;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    // Leading-edge dithered cliff face so the entering wave has bold 2.5D volume too
+    ctx.beginPath();
+    ctx.moveTo(headPts[0].x, headPts[0].y);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(headPts[i].x, headPts[i].y);
+    for (let i = STEPS; i >= 0; i--) ctx.lineTo(headPts[i].x + leadDx, headPts[i].y + leadDy);
+    ctx.closePath();
+    ctx.fillStyle = wallFill;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(headPts[0].x + leadDx, headPts[0].y + leadDy);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(headPts[i].x + leadDx, headPts[i].y + leadDy);
+    ctx.lineWidth = st.strokeW * 0.75;
+    ctx.strokeStyle = COL_INK;
+    ctx.stroke();
+
+    // 3. Draw main top stratum surface (100% opaque Paper Ivory or Signal Vermilion)
+    ctx.beginPath();
+    ctx.moveTo(headPts[0].x, headPts[0].y);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(headPts[i].x, headPts[i].y);
+    for (let i = STEPS; i >= 0; i--) ctx.lineTo(tailPts[i].x, tailPts[i].y);
+    ctx.closePath();
+    ctx.fillStyle = st.fillCol;
+    ctx.fill();
+
+    // Optional survey grid clipped cleanly inside Base Layer 0
+    if (st.hasGrid) {
+      ctx.save();
+      ctx.clip();
+      drawBaseSurveyGrid();
+      ctx.restore();
+    }
+
+    // Crisp architectural top contour outlines along both leading & trailing edges
+    ctx.beginPath();
+    ctx.moveTo(headPts[0].x, headPts[0].y);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(headPts[i].x, headPts[i].y);
+    ctx.lineWidth = st.strokeW;
+    ctx.strokeStyle = st.strokeCol;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(tailPts[0].x, tailPts[0].y);
+    for (let i = 1; i <= STEPS; i++) ctx.lineTo(tailPts[i].x, tailPts[i].y);
+    ctx.lineWidth = st.strokeW;
+    ctx.strokeStyle = st.strokeCol;
+    ctx.stroke();
+
+    // 4. Crisp horizontal elevation index tag positioned inside the visible outer shoulder of the stratum
+    if (st.label) {
+      const sampleIdx = Math.round(STEPS * (0.36 + st.idx * 0.06));
+      const pEdge = headPts[sampleIdx];
+      // Offset slightly inward from leading edge so next layer never clips it
+      const tx = pEdge.x - 95 * COS_A;
+      const ty = pEdge.y + 95 * SIN_A;
+      if (tx > 180 && tx < W - 180 && ty > 140 && ty < H - 140) {
+        const tw = 142;
+        const th = 44;
+        const rx = Math.round(tx - tw * 0.5);
+        const ry = Math.round(ty - th * 0.5);
+        ctx.fillStyle = COL_INK;
+        ctx.fillRect(rx + 6, ry + 6, tw, th);
+        ctx.fillStyle = COL_PAPER;
+        ctx.fillRect(rx, ry, tw, th);
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = COL_INK;
+        ctx.strokeRect(rx, ry, tw, th);
+        ctx.font = '700 24px "JetBrains Mono", "IBM Plex Mono", "Consolas", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = COL_INK;
+        ctx.fillText(st.label, Math.round(tx), Math.round(ty + 1));
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function (8s Full-Frame Wipe Transition)
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+    // 1. Solid Chroma Key Background (#00FF00)
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Render 7 staggered 2.5D topographic strata from base (0) to Vermilion summit (6)
+    for (let k = 0; k < STRATA.length; k++) {
+      drawStratum(STRATA[k], t);
+    }
+  }
+
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(4.0); // Full-coverage cut frame
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      render((now - startTime) * 0.001);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4K Radial Chronology Dial & Optical Compass — Chronology Series</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background-color: #000000;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Logical 2K design space (16:9). Automatically scales backing store to 4K (3840x2160)
+  // when rendered/captured in a 4K viewport or 2x DPR context.
+  const LW = 2560;
+  const LH = 1440;
+  const LOOP_DURATION = 12.0; // seconds — 4 quadrant lock-on cycles of 3.0s each
+  const SEGMENTS = 4;
+  const SEG_DURATION = LOOP_DURATION / SEGMENTS; // 3.0s
+  const TAU = Math.PI * 2;
+  const HALF_PI = Math.PI * 0.5;
+
+  // Locked Palette: Cartographic Reticle & Optical Lens
+  const COL_BG     = '#000000'; // Solid Screen / Add composite background
+  const COL_WHITE  = '#E8F0F2'; // Optical White — primary dial, brackets, hero serif
+  const COL_STEEL  = '#7FA6B8'; // Surveyor Steel Blue — outer degree ring & telemetry
+  const COL_AMBER  = '#E8B84B'; // Amber Reticle — active quadrant arc, needle, lock-on
+  const COL_SLATE  = '#3E5663'; // Muted Slate — secondary dashed ring & crosshairs
+
+  // Typography stacks (lining editorial serif + crisp tabular monospace)
+  const FONT_SERIF = '"Times New Roman", "Cambria", "Didot", "Bodoni MT", serif';
+  const FONT_MONO  = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
+
+  // Four modular chronological quadrants (12, 3, 6, 9 o'clock)
+  const QUADRANTS = [
+    { label: '00', roman: 'I',   deg: '000°', angle: -HALF_PI },
+    { label: '25', roman: 'II',  deg: '090°', angle: 0 },
+    { label: '50', roman: 'III', deg: '180°', angle: HALF_PI },
+    { label: '75', roman: 'IV',  deg: '270°', angle: Math.PI }
+  ];
+
+  // Safe layout constants (consistent with Concept #1 series grammar)
+  const SAFE_X = 160;
+  const SAFE_Y = 124;
+  const CX = LW * 0.5;  // 1280
+  const CY = LH * 0.5;  // 720
+
+  // Concentric dial radii (total diameter <= 1060px -> >= 190px vertical clearance inside 1440px)
+  const R_OUTER_RING  = 492;
+  const R_MID_DASH    = 416;
+  const R_MAIN_DATUM  = 342;
+  const R_INNER_ARC   = 278;
+  const R_MICRO_RING  = 214;
+  const R_CENTER_HOLE = 136;
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function syncResolution(forceW, forceH) {
+    let targetW = LW;
+    let targetH = LH;
+    if (forceW && forceH) {
+      targetW = forceW;
+      targetH = forceH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const effW = Math.round((rect.width || window.innerWidth || LW) * dpr);
+      if (effW > LW) {
+        targetW = 3840;
+        targetH = 2160;
+      }
+    }
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    renderScale = canvas.width / LW;
+  }
+
+  syncResolution();
+  window.addEventListener('resize', () => syncResolution());
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Easing & Math Utilities (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3 - 2 * t);
+  }
+
+  function cubicBezier(p1x, p1y, p2x, p2y, x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const cx = 3 * p1x;
+    const bx = 3 * (p2x - p1x) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * p1y;
+    const by = 3 * (p2y - p1y) - cy;
+    const ay = 1 - cy - by;
+
+    let t = x;
+    for (let i = 0; i < 6; i++) {
+      const xt = ((ax * t + bx) * t + cx) * t - x;
+      const dx = (3 * ax * t + 2 * bx) * t + cx;
+      if (Math.abs(dx) < 1e-6) break;
+      t -= xt / dx;
+      t = clamp01(t);
+    }
+    return ((ay * t + by) * t + cy) * t;
+  }
+
+  // Strong asymmetric editorial sweep: brisk release, crisp optical settle
+  function easeEditorialSweep(u) {
+    return cubicBezier(0.64, 0.0, 0.16, 1.0, u);
+  }
+
+  // Strong ease-out (from animate skill)
+  function easeOutStrong(u) {
+    return cubicBezier(0.23, 1.0, 0.32, 1.0, u);
+  }
+
+  // Strictly fixed-width tabular monospace rendering
+  function drawTabularMono(text, x, y, size, color, alpha, align = 'center', charAdvance = 0.64) {
+    ctx.save();
+    ctx.globalAlpha = clamp01(alpha);
+    ctx.fillStyle = color;
+    ctx.font = `500 ${size}px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const adv = size * charAdvance;
+    const totalW = text.length * adv;
+    let startX = x;
+    if (align === 'center') startX = x - totalW * 0.5 + adv * 0.5;
+    else if (align === 'left') startX = x + adv * 0.5;
+    else if (align === 'right') startX = x - totalW + adv * 0.5;
+
+    for (let i = 0; i < text.length; i++) {
+      ctx.fillText(text[i], startX + i * adv, y);
+    }
+    ctx.restore();
+  }
+
+  // Shortest angular distance in radians [0, PI]
+  function angleDist(a, b) {
+    let d = Math.abs((a - b) % TAU);
+    if (d > Math.PI) d = TAU - d;
+    return d;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Motion Choreography State (100% Seamless over 12.0s)
+  // ---------------------------------------------------------------------------
+  function getMotionState(t) {
+    const rawSeg = t / SEG_DURATION;
+    const segIdx = Math.floor(rawSeg) % SEGMENTS;
+    const localU = rawSeg - Math.floor(rawSeg);
+
+    // Subtle anticipation wind-up right before sweep [0.02 .. 0.11]
+    const antU = clamp01((localU - 0.02) / 0.09);
+    const anticipationRad = -Math.sin(antU * Math.PI) * (2.2 * Math.PI / 180);
+
+    // Primary sweep across 90deg during [0.09 .. 0.72]
+    const moveStart = 0.09;
+    const moveEnd = 0.72;
+    const moveProgress = clamp01((localU - moveStart) / (moveEnd - moveStart));
+    const easedMove = easeEditorialSweep(moveProgress);
+
+    // Follow-through micro ring lags slightly behind main sweep [0.13 .. 0.78]
+    const followProgress = clamp01((localU - 0.13) / (0.78 - 0.13));
+    const easedFollow = easeEditorialSweep(followProgress);
+
+    // Continuous quadrant index in [0, 4)
+    const continuousStep = (segIdx + easedMove) % SEGMENTS;
+    const activeAngle = -HALF_PI + (segIdx + easedMove) * HALF_PI + anticipationRad;
+    const followAngle = -HALF_PI + (segIdx + easedFollow) * HALF_PI;
+
+    // Velocity estimate [0..1] for aperture breathing
+    const eps = 0.004;
+    const pA = easeEditorialSweep(clamp01((localU - eps - moveStart) / (moveEnd - moveStart)));
+    const pB = easeEditorialSweep(clamp01((localU + eps - moveStart) / (moveEnd - moveStart)));
+    const velocity = clamp01(((pB - pA) / (2 * eps)) * 0.42);
+
+    // Lock-on ripple fires as sweep settles onto target quadrant [0.68 .. 0.98]
+    const lockRippleU = clamp01((localU - 0.68) / 0.30);
+    const isRippling = localU >= 0.68 && localU <= 0.98;
+
+    const distToNearest = Math.min(easedMove, 1 - easedMove);
+    const lockFactor = 1 - smoothstep(0.0, 0.14, distToNearest);
+    const nearestIdx = Math.round(segIdx + easedMove) % SEGMENTS;
+
+    return {
+      segIdx,
+      localU,
+      easedMove,
+      continuousStep,
+      activeAngle,
+      followAngle,
+      velocity,
+      lockFactor,
+      lockRippleU,
+      isRippling,
+      nearestIdx
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 1: Series-Consistent Medium-Format Viewfinder Frame
+  // ---------------------------------------------------------------------------
+  function drawViewfinderFrame(state, phase) {
+    const left = SAFE_X;
+    const right = LW - SAFE_X;
+    const top = SAFE_Y;
+    const bottom = LH - SAFE_Y;
+    const bracketLen = 46;
+    const cornerBoost = state.isRippling ? Math.sin(state.lockRippleU * Math.PI) * 0.22 : 0;
+
+    ctx.save();
+    ctx.lineCap = 'square';
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 2.25;
+    ctx.globalAlpha = 0.56 + cornerBoost;
+
+    const corners = [
+      [left, top, 1, 1],
+      [right, top, -1, 1],
+      [left, bottom, 1, -1],
+      [right, bottom, -1, -1]
+    ];
+    for (const [cx, cy, dx, dy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + dy * bracketLen);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx + dx * bracketLen, cy);
+      ctx.stroke();
+
+      ctx.fillStyle = COL_AMBER;
+      ctx.globalAlpha = 0.62 + cornerBoost * 1.4;
+      ctx.fillRect(cx + dx * 13 - 2, cy + dy * 13 - 2, 4, 4);
+      ctx.globalAlpha = 0.56 + cornerBoost;
+    }
+
+    // Subtle top, bottom, and side optical center ticks
+    ctx.strokeStyle = COL_STEEL;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    ctx.moveTo(CX, top); ctx.lineTo(CX, top + 20);
+    ctx.moveTo(CX, bottom); ctx.lineTo(CX, bottom - 20);
+    ctx.moveTo(left, CY); ctx.lineTo(left + 20, CY);
+    ctx.moveTo(right, CY); ctx.lineTo(right - 20, CY);
+    ctx.stroke();
+
+    // Top-left & top-right calibration hairlines
+    ctx.strokeStyle = COL_STEEL;
+    ctx.globalAlpha = 0.40;
+    ctx.beginPath();
+    ctx.moveTo(left + 64, top + 1); ctx.lineTo(left + 230, top + 1);
+    ctx.moveTo(right - 64, top + 1); ctx.lineTo(right - 230, top + 1);
+    ctx.stroke();
+
+    // Top telemetry (pure modular phase & degree — zero UI chrome)
+    const degVal = ((state.continuousStep / SEGMENTS) * 360) % 360;
+    drawTabularMono(degVal.toFixed(1).padStart(5, '0') + '°', right - 68, top + 28, 20, COL_STEEL, 0.72, 'right');
+
+    const cycVal = ((state.continuousStep / SEGMENTS) * 100) % 100;
+    drawTabularMono(cycVal.toFixed(2).padStart(5, '0'), left + 70, top + 28, 20, COL_STEEL, 0.72, 'left');
+
+    // Bottom-left & bottom-right quadrant indicator dots
+    for (let i = 0; i < SEGMENTS; i++) {
+      const dx = left + 52 + i * 18;
+      const dy = bottom - 24;
+      const isCur = i === state.nearestIdx;
+      ctx.fillStyle = isCur ? COL_AMBER : COL_SLATE;
+      ctx.globalAlpha = isCur ? 0.95 : 0.60;
+      ctx.beginPath();
+      ctx.arc(dx, dy, isCur ? 3.8 : 2.5, 0, TAU);
+      ctx.fill();
+    }
+
+    // Breathing micro indicator beside top-left readout
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = 0.55 + 0.35 * Math.sin(phase * 2);
+    ctx.beginPath();
+    ctx.arc(left + 50, top + 28, 3.2, 0, TAU);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 2: Outer Linear-Rotating Degree Ring & Counter-Rotating Dashed Ring
+  // ---------------------------------------------------------------------------
+  function drawRotatingRings(phase) {
+    ctx.save();
+    ctx.translate(CX, CY);
+
+    // 2A. Outer Degree Calibration Ring — Linear Clockwise (+360deg / 12s)
+    ctx.save();
+    ctx.rotate(phase);
+
+    // Faint structural hair-circle
+    ctx.strokeStyle = COL_SLATE;
+    ctx.lineWidth = 1.25;
+    ctx.globalAlpha = 0.65;
+    ctx.beginPath();
+    ctx.arc(0, 0, R_OUTER_RING, 0, TAU);
+    ctx.stroke();
+
+    // 72 degree ticks (every 5 degrees)
+    for (let i = 0; i < 72; i++) {
+      const a = (i / 72) * TAU - HALF_PI;
+      const isCardinal = i % 18 === 0;
+      const isMajor = i % 6 === 0;
+      const len = isCardinal ? 24 : isMajor ? 15 : 8;
+
+      const x0 = Math.cos(a) * R_OUTER_RING;
+      const y0 = Math.sin(a) * R_OUTER_RING;
+      const x1 = Math.cos(a) * (R_OUTER_RING + len);
+      const y1 = Math.sin(a) * (R_OUTER_RING + len);
+
+      ctx.strokeStyle = isCardinal ? COL_WHITE : COL_STEEL;
+      ctx.lineWidth = isCardinal ? 2.2 : isMajor ? 1.5 : 1.1;
+      ctx.globalAlpha = isCardinal ? 0.85 : isMajor ? 0.65 : 0.40;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+
+      // Cardinal degree numerals rotating cleanly on the outer rim
+      if (isCardinal) {
+        const degLabel = String((i * 5) % 360).padStart(3, '0') + '°';
+        ctx.save();
+        ctx.translate(Math.cos(a) * (R_OUTER_RING + 44), Math.sin(a) * (R_OUTER_RING + 44));
+        ctx.rotate(a + HALF_PI);
+        drawTabularMono(degLabel, 0, 0, 15, COL_STEEL, 0.72, 'center');
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+
+    // 2B. Mid Dashed Chronology Ring — Linear Counter-Clockwise (-360deg / 12s)
+    ctx.save();
+    ctx.rotate(-phase);
+
+    ctx.strokeStyle = COL_SLATE;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.78;
+    ctx.setLineDash([8, 12]);
+    ctx.beginPath();
+    ctx.arc(0, 0, R_MID_DASH, 0, TAU);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 12 subtle radial vernier ticks + 4 diagonal '+' cartographic crosses
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * TAU;
+      const x0 = Math.cos(a) * (R_MID_DASH - 9);
+      const y0 = Math.sin(a) * (R_MID_DASH - 9);
+      const x1 = Math.cos(a) * (R_MID_DASH + 9);
+      const y1 = Math.sin(a) * (R_MID_DASH + 9);
+
+      ctx.strokeStyle = COL_STEEL;
+      ctx.lineWidth = 1.4;
+      ctx.globalAlpha = 0.55;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < 4; i++) {
+      const a = i * HALF_PI + Math.PI * 0.25;
+      const rx = Math.cos(a) * (R_MID_DASH + 38);
+      const ry = Math.sin(a) * (R_MID_DASH + 38);
+      const cs = 6.5;
+      ctx.strokeStyle = COL_STEEL;
+      ctx.lineWidth = 1.4;
+      ctx.globalAlpha = 0.58;
+      ctx.beginPath();
+      ctx.moveTo(rx - cs, ry); ctx.lineTo(rx + cs, ry);
+      ctx.moveTo(rx, ry - cs); ctx.lineTo(rx, ry + cs);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 3: Fixed Era Quadrant Track, Crosshairs & 4 Cardinal Hollow Nodes
+  // ---------------------------------------------------------------------------
+  function drawQuadrantTrack(state) {
+    ctx.save();
+    ctx.translate(CX, CY);
+
+    // Subtle diagonal lens-mount corner arcs breathing with sweep velocity
+    const mountR = R_OUTER_RING + 68 + state.velocity * 14;
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.8;
+    ctx.globalAlpha = 0.34 + state.lockFactor * 0.20;
+    const arcSpan = (18 * Math.PI) / 180;
+    for (let q = 0; q < 4; q++) {
+      const a = q * HALF_PI + Math.PI * 0.25;
+      ctx.beginPath();
+      ctx.arc(0, 0, mountR, a - arcSpan * 0.5, a + arcSpan * 0.5);
+      ctx.stroke();
+    }
+
+    // Subtle cardinal crosshair spokes (stopping cleanly outside center hole & hollow nodes)
+    ctx.strokeStyle = COL_SLATE;
+    ctx.lineWidth = 1.3;
+    ctx.globalAlpha = 0.65;
+    for (let q = 0; q < 4; q++) {
+      const a = QUADRANTS[q].angle;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      ctx.beginPath();
+      ctx.moveTo(ca * (R_CENTER_HOLE + 18), sa * (R_CENTER_HOLE + 18));
+      ctx.lineTo(ca * (R_MAIN_DATUM - 26), sa * (R_MAIN_DATUM - 26));
+      ctx.stroke();
+    }
+
+    // Primary circular chronology datum line
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 2.0;
+    ctx.globalAlpha = 0.72;
+    ctx.beginPath();
+    ctx.arc(0, 0, R_MAIN_DATUM, 0, TAU);
+    ctx.stroke();
+
+    // Inner calibration hairline circle
+    ctx.strokeStyle = COL_STEEL;
+    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = 0.42;
+    ctx.beginPath();
+    ctx.arc(0, 0, R_INNER_ARC, 0, TAU);
+    ctx.stroke();
+
+    // 4 Cardinal Hollow Nodes (Scale-in + Amber highlight when locked)
+    for (let i = 0; i < SEGMENTS; i++) {
+      const q = QUADRANTS[i];
+      const nx = Math.cos(q.angle) * R_MAIN_DATUM;
+      const ny = Math.sin(q.angle) * R_MAIN_DATUM;
+
+      const dAng = angleDist(state.activeAngle, q.angle);
+      const active = 1 - smoothstep(0.0, 0.28, dAng);
+
+      // Expanding optical lock-on ripple centered on the active hollow node
+      if (state.isRippling && i === state.nearestIdx) {
+        const ru = easeOutStrong(state.lockRippleU);
+        const rippleR = 16 + ru * 64;
+        ctx.strokeStyle = COL_AMBER;
+        ctx.lineWidth = 1.8 * (1 - ru * 0.5);
+        ctx.globalAlpha = (1 - ru) * 0.80;
+        ctx.beginPath();
+        ctx.arc(nx, ny, rippleR, 0, TAU);
+        ctx.stroke();
+      }
+
+      const nodeR = 10.5 + active * 4.5;
+
+      // Clear pure black aperture disc behind hollow node
+      ctx.fillStyle = COL_BG;
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.arc(nx, ny, nodeR + 4, 0, TAU);
+      ctx.fill();
+
+      // Outer hollow node ring
+      ctx.strokeStyle = active > 0.35 ? COL_AMBER : COL_WHITE;
+      ctx.lineWidth = 2.2 + active * 0.9;
+      ctx.globalAlpha = 0.82 + active * 0.18;
+      ctx.beginPath();
+      ctx.arc(nx, ny, nodeR, 0, TAU);
+      ctx.stroke();
+
+      // Inner core dot (subtle pulse on lock)
+      const coreR = 3.0 + active * (1.5 + (state.isRippling && i === state.nearestIdx ? Math.sin(state.lockRippleU * Math.PI) * 1.6 : 0));
+      ctx.fillStyle = active > 0.35 ? COL_AMBER : COL_STEEL;
+      ctx.globalAlpha = 0.70 + active * 0.30;
+      ctx.beginPath();
+      ctx.arc(nx, ny, coreR, 0, TAU);
+      ctx.fill();
+
+      // Quadrant Serif numeral & Roman label placed radially outside the datum ring
+      const lblR = R_MAIN_DATUM + 46;
+      const lx = Math.cos(q.angle) * lblR;
+      const ly = Math.sin(q.angle) * lblR;
+
+      ctx.save();
+      ctx.globalAlpha = 0.65 + active * 0.35;
+      ctx.fillStyle = active > 0.45 ? COL_WHITE : COL_STEEL;
+      ctx.font = `${active > 0.5 ? '600' : '400'} 30px ${FONT_SERIF}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(q.label, lx, ly);
+      ctx.restore();
+
+      // Roman numeral just inside the datum ring
+      const romR = R_MAIN_DATUM - 38;
+      drawTabularMono(
+        q.roman,
+        Math.cos(q.angle) * romR,
+        Math.sin(q.angle) * romR,
+        16,
+        active > 0.45 ? COL_AMBER : COL_STEEL,
+        0.58 + active * 0.42,
+        'center'
+      );
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 4: Active Amber Reticle Arc, Vernier Needle & Follow-Through Ring
+  // ---------------------------------------------------------------------------
+  function drawActiveReticle(state) {
+    ctx.save();
+    ctx.translate(CX, CY);
+
+    // 4A. Follow-Through Micro Crosshair Ring (lags smoothly behind main sweep)
+    ctx.save();
+    ctx.rotate(state.followAngle);
+
+    ctx.strokeStyle = COL_STEEL;
+    ctx.lineWidth = 1.4;
+    ctx.globalAlpha = 0.52 + state.lockFactor * 0.20;
+    ctx.setLineDash([3, 7]);
+    ctx.beginPath();
+    ctx.arc(0, 0, R_MICRO_RING, 0, TAU);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 4 tiny optical focus ticks on micro ring
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.75;
+    for (let i = 0; i < 4; i++) {
+      const a = i * HALF_PI;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * (R_MICRO_RING - 10), Math.sin(a) * (R_MICRO_RING - 10));
+      ctx.lineTo(Math.cos(a) * (R_MICRO_RING + 10), Math.sin(a) * (R_MICRO_RING + 10));
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 4B. Active Amber Focus Arc & Precision Vernier Pointer
+    ctx.save();
+    ctx.rotate(state.activeAngle);
+
+    const arcBreath = 1.0 + state.velocity * 0.035;
+    const focusR = R_INNER_ARC * arcBreath;
+    const halfSpan = (28 * Math.PI) / 180;
+
+    // Primary segmented Amber focus arc
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 3.2;
+    ctx.globalAlpha = 0.90;
+    ctx.beginPath();
+    ctx.arc(0, 0, focusR, -halfSpan, halfSpan);
+    ctx.stroke();
+
+    // Twin flanking fine bracket arcs on the opposite side (balance the optical instrument)
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.45;
+    ctx.beginPath();
+    ctx.arc(0, 0, focusR, Math.PI - halfSpan * 0.45, Math.PI + halfSpan * 0.45);
+    ctx.stroke();
+
+    // Precision radial vernier needle pointing directly toward the active hollow node
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 2.4;
+    ctx.globalAlpha = 0.95;
+    ctx.beginPath();
+    ctx.moveTo(R_CENTER_HOLE + 22, 0);
+    ctx.lineTo(R_MAIN_DATUM - 22, 0);
+    ctx.stroke();
+
+    // Outer optical index needle beyond the datum ring
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 2.0;
+    ctx.globalAlpha = 0.88;
+    ctx.beginPath();
+    ctx.moveTo(R_MAIN_DATUM + 68, 0);
+    ctx.lineTo(R_OUTER_RING - 12, 0);
+    ctx.stroke();
+
+    // Crisp triangular vernier pointer sitting just inside the outer degree ring
+    const tipX = R_OUTER_RING - 4;
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = 0.98;
+    ctx.beginPath();
+    ctx.moveTo(tipX, 0);
+    ctx.lineTo(tipX - 13, -7);
+    ctx.lineTo(tipX - 13, 7);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 5: Central Optical Aperture & Hero Editorial Serif Number Ticker
+  // ---------------------------------------------------------------------------
+  function drawCenterReadout(state) {
+    ctx.save();
+    ctx.translate(CX, CY);
+
+    // Subtle aperture ring framing the hero numeral
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.48 + state.lockFactor * 0.30;
+    ctx.beginPath();
+    ctx.arc(0, 0, R_CENTER_HOLE, 0, TAU);
+    ctx.stroke();
+
+    // Four delicate cardinal notch ticks inside the aperture ring
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 1.8;
+    ctx.globalAlpha = 0.65 + state.lockFactor * 0.30;
+    for (let i = 0; i < 4; i++) {
+      const a = i * HALF_PI;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * (R_CENTER_HOLE - 10), Math.sin(a) * (R_CENTER_HOLE - 10));
+      ctx.lineTo(Math.cos(a) * R_CENTER_HOLE, Math.sin(a) * R_CENTER_HOLE);
+      ctx.stroke();
+    }
+
+    // Active Quadrant Roman label above the hero numeral
+    const activeQ = QUADRANTS[state.nearestIdx];
+    drawTabularMono(activeQ.roman, 0, -78, 20, COL_AMBER, 0.85 + state.lockFactor * 0.15, 'center');
+
+    // Tiny calibrated lock-on diamond above Roman label
+    const dSize = 5.0 + state.lockFactor * 2.0;
+    ctx.save();
+    ctx.translate(0, -104);
+    ctx.rotate(Math.PI * 0.25);
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = 0.40 + state.lockFactor * 0.60;
+    ctx.fillRect(-dSize * 0.5, -dSize * 0.5, dSize, dSize);
+    ctx.restore();
+
+    // Clipped vertical Number Ticker for Hero Editorial Serif (00 -> 25 -> 50 -> 75 -> 00)
+    const currIdx = state.segIdx;
+    const nextIdx = (state.segIdx + 1) % SEGMENTS;
+    const rollU = state.easedMove;
+    const slotH = 104;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(-96, -50, 192, 100);
+    ctx.clip();
+
+    ctx.font = `400 104px ${FONT_SERIF}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const outAlpha = 1 - smoothstep(0.15, 0.75, rollU);
+    if (outAlpha > 0.01) {
+      ctx.fillStyle = COL_WHITE;
+      ctx.globalAlpha = outAlpha;
+      ctx.fillText(QUADRANTS[currIdx].label, 0, 3 - rollU * slotH);
+    }
+
+    const inAlpha = smoothstep(0.25, 0.85, rollU);
+    if (inAlpha > 0.01) {
+      ctx.fillStyle = COL_WHITE;
+      ctx.globalAlpha = inAlpha;
+      ctx.fillText(QUADRANTS[nextIdx].label, 0, 3 + (1 - rollU) * slotH);
+    }
+    ctx.restore();
+
+    // Continuous tabular degree readout below the hero numeral
+    const degVal = ((state.continuousStep / SEGMENTS) * 360) % 360;
+    drawTabularMono(degVal.toFixed(1).padStart(5, '0') + '°', 0, 78, 19, COL_STEEL, 0.88, 'center');
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+    const state = getMotionState(t);
+
+    // Pure #000000 background in backing pixels
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Scale uniformly from 2K logical grid (2560x1440) to active backing resolution (2K or 4K)
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // 1. Medium-format viewfinder frame
+    drawViewfinderFrame(state, phase);
+
+    // 2. Outer linear degree ring (+360°) & counter-rotating dashed scale (-360°)
+    drawRotatingRings(phase);
+
+    // 3. Fixed quadrant track, hollow nodes & lock-on ripple
+    drawQuadrantTrack(state);
+
+    // 4. Active amber reticle arc, vernier needle & follow-through micro ring
+    drawActiveReticle(state);
+
+    // 5. Center optical aperture & hero editorial serif ticker
+    drawCenterReadout(state);
+  }
+
+  // Deterministic hooks for HTML-to-video frame-stepping capture
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setRenderResolution = (w, h) => {
+    syncResolution(w, h);
+    render(0);
+  };
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4K Multi-Column Doomscroll Wall — Attention Economy Series</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background-color: #00FF00;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Logical 2K design space (16:9). Scales backing store automatically to 4K (3840x2160)
+  // when rendered/captured in a 4K viewport or 2x DPR context.
+  const LW = 2560;
+  const LH = 1440;
+  const LOOP_DURATION = 12.0; // seconds — side cols: +1 cycle down, center col: -2 cycles up
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: Tactile Paper-Cut & Archival Collage Stack (Neo-Brutalist Editorial)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_PAPER  = '#F2EFE9'; // Warm Newsprint Paper
+  const COL_INK    = '#141414'; // Carbon Ink
+  const COL_ACCENT = '#E85D2A'; // Editorial Persimmon
+  const COL_GRAY   = '#C9C4B8'; // Warm Archival Gray
+
+  const FONT_MONO  = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
+
+  const CY = LH * 0.5; // 720 — horizontal Attention Zone datum
+
+  // Three opposing parallax columns (generous horizontal safe margins)
+  const COLUMNS = [
+    {
+      name: 'left',
+      x: 196,
+      w: 632,
+      cardH: 492,
+      gap: 48,
+      cycles: 1,        // +1 full modular cycle downward per 12s
+      dir: 1,
+      phaseShift: 0.12,
+      baseFill: COL_GRAY,
+      dominant: false,
+      cards: [
+        { id: 'L1', code: '0142', kind: 'bars' },
+        { id: 'L2', code: '0388', kind: 'circle' },
+        { id: 'L3', code: '0510', kind: 'grid' },
+        { id: 'L4', code: '0724', kind: 'frame' }
+      ]
+    },
+    {
+      name: 'center',
+      x: 904,
+      w: 752,
+      cardH: 548,
+      gap: 52,
+      cycles: 2,        // 2 full modular cycles upward per 12s (strong opposing parallax)
+      dir: -1,
+      phaseShift: 0.0,
+      baseFill: COL_PAPER,
+      dominant: true,
+      cards: [
+        { id: 'C1', code: '0482', kind: 'circle' },
+        { id: 'C2', code: '0819', kind: 'bars' },
+        { id: 'C3', code: '0604', kind: 'frame' },
+        { id: 'C4', code: '0935', kind: 'grid' }
+      ]
+    },
+    {
+      name: 'right',
+      x: 1732,
+      w: 632,
+      cardH: 492,
+      gap: 48,
+      cycles: 1,        // +1 full modular cycle downward per 12s (offset from left col)
+      dir: 1,
+      phaseShift: 0.58,
+      baseFill: COL_GRAY,
+      dominant: false,
+      cards: [
+        { id: 'R1', code: '0290', kind: 'frame' },
+        { id: 'R2', code: '0645', kind: 'grid' },
+        { id: 'R3', code: '0871', kind: 'bars' },
+        { id: 'R4', code: '0416', kind: 'circle' }
+      ]
+    }
+  ];
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function syncResolution(forceW, forceH) {
+    let targetW = LW;
+    let targetH = LH;
+    if (forceW && forceH) {
+      targetW = forceW;
+      targetH = forceH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const effW = Math.round((rect.width || window.innerWidth || LW) * dpr);
+      if (effW > LW) {
+        targetW = 3840;
+        targetH = 2160;
+      }
+    }
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    renderScale = canvas.width / LW;
+  }
+
+  syncResolution();
+  window.addEventListener('resize', () => syncResolution());
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Math & Neo-Brutalist Drawing Helpers (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3 - 2 * t);
+  }
+
+  function drawBrutalistBox(x, y, w, h, fill, borderW = 4, shadowX = 10, shadowY = 10) {
+    if (shadowX !== 0 || shadowY !== 0) {
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(x + shadowX, y + shadowY, w, h);
+    }
+    ctx.fillStyle = fill;
+    ctx.fillRect(x, y, w, h);
+    if (borderW > 0) {
+      ctx.strokeStyle = COL_INK;
+      ctx.lineWidth = borderW;
+      ctx.strokeRect(x, y, w, h);
+    }
+  }
+
+  function drawTabularMono(text, x, y, size, color, align = 'left', weight = '700', charAdvance = 0.62) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.font = `${weight} ${size}px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const adv = size * charAdvance;
+    const totalW = text.length * adv;
+    let startX = x;
+    if (align === 'center') startX = x - totalW * 0.5 + adv * 0.5;
+    else if (align === 'left') startX = x + adv * 0.5;
+    else if (align === 'right') startX = x - totalW + adv * 0.5;
+
+    for (let i = 0; i < text.length; i++) {
+      ctx.fillText(text[i], startX + i * adv, y);
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Card Renderer with Continuous Attention-Zone Highlight
+  // ---------------------------------------------------------------------------
+  function drawWallCard(col, card, x, y, w, h, attention) {
+    const scale = col.dominant ? (1.0 + attention * 0.032) : (1.0 + attention * 0.015);
+    const cx = x + w * 0.5;
+    const cy = y + h * 0.5;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(scale, scale);
+
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    const shadow = col.dominant ? (14 + attention * 5) : (10 + attention * 3);
+    const borderW = col.dominant ? 4.5 : 4.0;
+    const bodyFill = attention > 0.55 && !col.dominant ? COL_PAPER : col.baseFill;
+
+    // Outer card shell
+    drawBrutalistBox(-hw, -hh, w, h, bodyFill, borderW, shadow, shadow);
+
+    // Header strip (lights up Editorial Persimmon when crossing the horizontal attention datum)
+    const headH = col.dominant ? 52 : 46;
+    const litHeader = attention > 0.42;
+    ctx.fillStyle = litHeader ? COL_ACCENT : (col.dominant ? COL_GRAY : COL_PAPER);
+    ctx.fillRect(-hw + 2, -hh + 2, w - 4, headH - 2);
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(-hw, -hh + headH, w, 4);
+
+    drawTabularMono(`#${card.id}`, -hw + 20, -hh + headH * 0.5 + 1, col.dominant ? 20 : 18, COL_INK, 'left');
+    drawTabularMono(card.code, hw - 20, -hh + headH * 0.5 + 1, col.dominant ? 20 : 18, COL_INK, 'right');
+
+    // Inner visual artwork container
+    const pad = col.dominant ? 26 : 22;
+    const mw = w - pad * 2;
+    const mh = h - headH - pad * 2 - 96;
+    const mx = -hw + pad;
+    const my = -hh + headH + pad;
+
+    drawBrutalistBox(mx, my, mw, mh, col.dominant ? COL_GRAY : COL_PAPER, 3.5, 0, 0);
+
+    // Geometric artwork per card kind
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mx + 2, my + 2, mw - 4, mh - 4);
+    ctx.clip();
+
+    const gcx = mx + mw * 0.5;
+    const gcy = my + mh * 0.5;
+
+    if (card.kind === 'circle') {
+      ctx.fillStyle = COL_INK;
+      ctx.beginPath();
+      ctx.arc(gcx, gcy, Math.min(mw, mh) * 0.34, 0, TAU);
+      ctx.fill();
+
+      ctx.fillStyle = litHeader ? COL_ACCENT : COL_PAPER;
+      ctx.beginPath();
+      ctx.arc(gcx, gcy, Math.min(mw, mh) * 0.16, 0, TAU);
+      ctx.fill();
+
+      // Flanking vertical rule lines
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(mx + 28, my + 24, 4, mh - 48);
+      ctx.fillRect(mx + mw - 32, my + 24, 4, mh - 48);
+    } else if (card.kind === 'bars') {
+      ctx.fillStyle = COL_PAPER;
+      ctx.fillRect(mx, my, mw, mh);
+
+      const vals = [0.35, 0.62, 0.48, 0.86, 0.58, 0.74];
+      const bw = Math.floor((mw - 90) / vals.length) - 12;
+      const gap = 16;
+      const totalBW = vals.length * bw + (vals.length - 1) * gap;
+      const bx0 = gcx - totalBW * 0.5;
+      const baseY = my + mh - 24;
+
+      for (let i = 0; i < vals.length; i++) {
+        const bh = (mh - 56) * vals[i];
+        const isPeak = i === 3;
+        drawBrutalistBox(
+          bx0 + i * (bw + gap),
+          baseY - bh,
+          bw,
+          bh,
+          isPeak && litHeader ? COL_ACCENT : COL_INK,
+          3,
+          4,
+          4
+        );
+      }
+    } else if (card.kind === 'frame') {
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(mx, my, mw, mh);
+
+      for (let r = 0; r < 3; r++) {
+        ctx.strokeStyle = r === 0 && litHeader ? COL_ACCENT : COL_PAPER;
+        ctx.lineWidth = r === 0 ? 4.5 : 2.5;
+        ctx.beginPath();
+        ctx.arc(gcx, gcy, 30 + r * 32, 0, TAU);
+        ctx.stroke();
+      }
+      ctx.fillStyle = litHeader ? COL_ACCENT : COL_PAPER;
+      ctx.beginPath();
+      ctx.moveTo(gcx + 16, gcy);
+      ctx.lineTo(gcx - 10, gcy - 14);
+      ctx.lineTo(gcx - 10, gcy + 14);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // 'grid' editorial collage blocks
+      ctx.fillStyle = COL_PAPER;
+      ctx.fillRect(mx, my, mw, mh);
+      const splitX = mx + mw * 0.44;
+      drawBrutalistBox(mx + 22, my + 22, mw * 0.44 - 34, mh - 44, litHeader ? COL_ACCENT : COL_INK, 3.5, 6, 6);
+      for (let r = 0; r < 3; r++) {
+        const rh = (mh - 68) / 3;
+        drawBrutalistBox(splitX + 10, my + 22 + r * (rh + 12), mw * 0.56 - 32, rh, COL_GRAY, 3, 5, 5);
+      }
+    }
+    ctx.restore();
+
+    // Bottom placeholder text bars + geometric signal tokens
+    const textY = my + mh + 22;
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(mx, textY, mw * 0.68, 16);
+    ctx.fillStyle = col.dominant ? COL_GRAY : COL_INK;
+    ctx.globalAlpha = col.dominant ? 1 : 0.35;
+    ctx.fillRect(mx, textY + 26, mw * 0.88, 11);
+    ctx.globalAlpha = 1;
+
+    // Bottom status bar with active Persimmon square
+    const footY = hh - 26;
+    ctx.fillStyle = litHeader ? COL_ACCENT : COL_INK;
+    ctx.fillRect(mx, footY - 8, 16, 16);
+    ctx.strokeStyle = COL_INK;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(mx + 38, footY, 7.5, 0, TAU);
+    ctx.stroke();
+
+    // Right mini bar
+    ctx.fillStyle = litHeader ? COL_ACCENT : COL_INK;
+    ctx.fillRect(mx + mw - 72, footY - 4, 72, 8);
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 2: Horizontal Attention Zone Focus Markers (Left & Right Perimeter)
+  // ---------------------------------------------------------------------------
+  function drawAttentionZoneGuides() {
+    ctx.save();
+
+    // Dashed horizontal attention hairline in the column gutters only (so cards sit cleanly on top)
+    ctx.strokeStyle = COL_INK;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([12, 10]);
+    ctx.beginPath();
+    ctx.moveTo(126, CY);
+    ctx.lineTo(LW - 126, CY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Left & Right bold Persimmon Neo-Brutalist pointer tabs
+    drawBrutalistBox(108, CY - 34, 44, 68, COL_ACCENT, 4.5, 8, 8);
+    drawBrutalistBox(LW - 152, CY - 34, 44, 68, COL_ACCENT, 4.5, 8, 8);
+
+    // Crisp inner ink triangle arrows pointing inward toward the attention datum
+    ctx.fillStyle = COL_PAPER;
+    ctx.beginPath();
+    ctx.moveTo(140, CY);
+    ctx.lineTo(122, CY - 12);
+    ctx.lineTo(122, CY + 12);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(LW - 140, CY);
+    ctx.lineTo(LW - 122, CY - 12);
+    ctx.lineTo(LW - 122, CY + 12);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const u = t / LOOP_DURATION; // [0 .. 1)
+
+    // Solid Chroma Key Background (#00FF00)
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // 1. Horizontal attention datum guides behind/between columns
+    drawAttentionZoneGuides();
+
+    // 2. Render side columns first, then dominant center column on top
+    const drawOrder = [COLUMNS[0], COLUMNS[2], COLUMNS[1]];
+
+    for (const col of drawOrder) {
+      const pitch = col.cardH + col.gap;
+      const n = col.cards.length;
+      const cycleLen = pitch * n;
+
+      // Exact integer cycle scroll distance -> 100% seamless loop from t=0 to t=12s
+      const rawOffset = (u * col.cycles * col.dir + col.phaseShift) * cycleLen;
+      const wrappedOffset = ((rawOffset % cycleLen) + cycleLen) % cycleLen;
+
+      // Tile enough cards above and below viewport [0..LH] so seams never appear
+      const firstK = Math.floor((-col.cardH - wrappedOffset) / pitch) - 1;
+      const lastK  = Math.ceil((LH + col.cardH - wrappedOffset) / pitch) + 1;
+
+      for (let k = firstK; k <= lastK; k++) {
+        const y = k * pitch + wrappedOffset;
+        if (y + col.cardH < -40 || y > LH + 40) continue;
+
+        const modIdx = ((k % n) + n) % n;
+        const card = col.cards[modIdx];
+
+        // Proximity to horizontal attention zone CY = 720
+        const cardCenterY = y + col.cardH * 0.5;
+        const dist = Math.abs(cardCenterY - CY);
+        const attention = 1 - smoothstep(0, col.cardH * 0.52, dist);
+
+        drawWallCard(col, card, col.x, y, col.w, col.cardH, attention);
+      }
+    }
+  }
+
+  // Deterministic hooks for external HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setRenderResolution = (w, h) => {
+    syncResolution(w, h);
+    render(0);
+  };
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(0);
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

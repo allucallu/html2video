@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4K Optical Viewfinder & Era Focus Frame — Chronology Series</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background-color: #000000;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Logical 2K design space (16:9). Automatically scales backing store to 4K (3840x2160)
+  // when rendered/captured in a 4K viewport or 2x DPR context.
+  const LW = 2560;
+  const LH = 1440;
+  const LOOP_DURATION = 8.0; // seconds — 2 calibrated focus lock-on cycles of 4.0s each
+  const CYCLES = 2;
+  const CYCLE_DUR = LOOP_DURATION / CYCLES; // 4.0s
+  const TAU = Math.PI * 2;
+  const HALF_PI = Math.PI * 0.5;
+
+  // Locked Palette: Cartographic Reticle & Optical Lens
+  const COL_BG     = '#000000'; // Solid Screen / Add composite background
+  const COL_WHITE  = '#E8F0F2'; // Optical White — viewfinder brackets, split-prism, serif index
+  const COL_STEEL  = '#7FA6B8'; // Surveyor Steel Blue — vertical focus scales & telemetry
+  const COL_AMBER  = '#E8B84B'; // Amber Reticle — calibration arcs, lock-on ripple, vernier pointers
+  const COL_SLATE  = '#3E5663'; // Muted Slate — micro ratio rulers & framing hairlines
+
+  const FONT_SERIF = '"Times New Roman", "Cambria", "Didot", "Bodoni MT", serif';
+  const FONT_MONO  = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
+
+  // Series-consistent safe margins
+  const SAFE_X = 152;
+  const SAFE_Y = 116;
+  const CX = LW * 0.5; // 1280
+  const CY = LH * 0.5; // 720
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function syncResolution(forceW, forceH) {
+    let targetW = LW;
+    let targetH = LH;
+    if (forceW && forceH) {
+      targetW = forceW;
+      targetH = forceH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const effW = Math.round((rect.width || window.innerWidth || LW) * dpr);
+      if (effW > LW) {
+        targetW = 3840;
+        targetH = 2160;
+      }
+    }
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    renderScale = canvas.width / LW;
+  }
+
+  syncResolution();
+  window.addEventListener('resize', () => syncResolution());
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Easing & Math Utilities (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3 - 2 * t);
+  }
+
+  function cubicBezier(p1x, p1y, p2x, p2y, x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const cx = 3 * p1x;
+    const bx = 3 * (p2x - p1x) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * p1y;
+    const by = 3 * (p2y - p1y) - cy;
+    const ay = 1 - cy - by;
+
+    let t = x;
+    for (let i = 0; i < 6; i++) {
+      const xt = ((ax * t + bx) * t + cx) * t - x;
+      const dx = (3 * ax * t + 2 * bx) * t + cx;
+      if (Math.abs(dx) < 1e-6) break;
+      t -= xt / dx;
+      t = clamp01(t);
+    }
+    return ((ay * t + by) * t + cy) * t;
+  }
+
+  // Sharp focus-ring convergence curve
+  function easeFocusPull(u) {
+    return cubicBezier(0.62, 0.0, 0.16, 1.0, u);
+  }
+
+  // Strong ease-out (from animate skill)
+  function easeOutStrong(u) {
+    return cubicBezier(0.23, 1.0, 0.32, 1.0, u);
+  }
+
+  function drawTabularMono(text, x, y, size, color, alpha, align = 'center', charAdvance = 0.64) {
+    ctx.save();
+    ctx.globalAlpha = clamp01(alpha);
+    ctx.fillStyle = color;
+    ctx.font = `500 ${size}px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const adv = size * charAdvance;
+    const totalW = text.length * adv;
+    let startX = x;
+    if (align === 'center') startX = x - totalW * 0.5 + adv * 0.5;
+    else if (align === 'left') startX = x + adv * 0.5;
+    else if (align === 'right') startX = x - totalW + adv * 0.5;
+
+    for (let i = 0; i < text.length; i++) {
+      ctx.fillText(text[i], startX + i * adv, y);
+    }
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Focus-Lock Motion State (100% Seamless over 8.0s = 2 x 4.0s cycles)
+  // ---------------------------------------------------------------------------
+  function getFocusState(t) {
+    const rawCyc = t / CYCLE_DUR;            // 0 .. 2
+    const cycIdx = Math.floor(rawCyc) % CYCLES;
+    const u = rawCyc - Math.floor(rawCyc);   // 0 .. 1 within 4.0s beat
+
+    // Focus hunt envelope: gently unlocks [0.06..0.24], pulls briskly to sharp lock [0.24..0.60],
+    // dwells locked [0.60..1.00]
+    const unlockU = smoothstep(0.06, 0.24, u);
+    const pullU   = easeFocusPull(clamp01((u - 0.24) / 0.36));
+    const defocus = unlockU * (1 - pullU); // 0 when locked, peaks smoothly ~0.65 mid-hunt
+
+    // Follow-through outer ring trails slightly behind pullU
+    const followPullU = easeFocusPull(clamp01((u - 0.28) / 0.40));
+    const followDefocus = smoothstep(0.08, 0.26, u) * (1 - followPullU);
+
+    // Cumulative stepped rotation: advances 90deg per cycle -> 180deg total over 8s
+    // (2-fold symmetric twin amber arcs are 100% identical at 0deg and 180deg!)
+    const arcAngle = (cycIdx + pullU) * HALF_PI;
+
+    // Lock-on moment fires at u = 0.58 and ripples through u = 0.92
+    const rippleU = clamp01((u - 0.58) / 0.34);
+    const isRippling = u >= 0.58 && u <= 0.92;
+
+    // Corner bracket pulse right on focus lock-on
+    const lockPulse = isRippling ? Math.sin(rippleU * Math.PI) : 0;
+
+    // Sharpness lock factor [0 = hunting, 1 = dead-sharp locked]
+    const lockFactor = 1 - clamp01(defocus * 1.35);
+
+    // Stepped era beat index (cycles 0 -> 1 -> 2 -> 3 cleanly across 8s, 4 steps of 2.0s)
+    const steppedBeat = Math.floor((t / LOOP_DURATION) * 4) % 4;
+
+    return {
+      cycIdx,
+      u,
+      defocus,
+      followDefocus,
+      arcAngle,
+      rippleU,
+      isRippling,
+      lockPulse,
+      lockFactor,
+      steppedBeat
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 1: Authoritative Medium-Format Corner Brackets & Rule-of-Thirds Marks
+  // ---------------------------------------------------------------------------
+  function drawViewfinderPerimeter(state, phase) {
+    const left = SAFE_X;
+    const right = LW - SAFE_X;
+    const top = SAFE_Y;
+    const bottom = LH - SAFE_Y;
+    const armLen = 78;
+
+    ctx.save();
+    ctx.lineCap = 'square';
+
+    // 1A. Four bold medium-format corner L-brackets (pulse gently on lock-on)
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 2.6;
+    ctx.globalAlpha = 0.68 + state.lockPulse * 0.30;
+
+    const corners = [
+      [left, top, 1, 1],
+      [right, top, -1, 1],
+      [left, bottom, 1, -1],
+      [right, bottom, -1, -1]
+    ];
+    for (const [cx, cy, dx, dy] of corners) {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy + dy * armLen);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx + dx * armLen, cy);
+      ctx.stroke();
+
+      // Secondary inner hairline corner tick
+      ctx.strokeStyle = COL_STEEL;
+      ctx.lineWidth = 1.25;
+      ctx.globalAlpha = 0.42 + state.lockPulse * 0.25;
+      ctx.beginPath();
+      ctx.moveTo(cx + dx * 16, cy + dy * 34);
+      ctx.lineTo(cx + dx * 16, cy + dy * 16);
+      ctx.lineTo(cx + dx * 34, cy + dy * 16);
+      ctx.stroke();
+
+      // Amber registration square inside corner
+      ctx.fillStyle = COL_AMBER;
+      ctx.globalAlpha = 0.65 + state.lockPulse * 0.35;
+      ctx.fillRect(cx + dx * 22 - 2.2, cy + dy * 22 - 2.2, 4.4, 4.4);
+
+      ctx.strokeStyle = COL_WHITE;
+      ctx.lineWidth = 2.6;
+      ctx.globalAlpha = 0.68 + state.lockPulse * 0.30;
+    }
+
+    // 1B. Delicate rule-of-thirds interior '+' optical marks (very low opacity so footage stays pristine)
+    const thirdsX = [left + (right - left) / 3, left + ((right - left) * 2) / 3];
+    const thirdsY = [top + (bottom - top) / 3, top + ((bottom - top) * 2) / 3];
+    ctx.strokeStyle = COL_SLATE;
+    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = 0.42 + state.lockPulse * 0.16;
+    const cs = 8;
+    for (const tx of thirdsX) {
+      for (const ty of thirdsY) {
+        ctx.beginPath();
+        ctx.moveTo(tx - cs, ty); ctx.lineTo(tx + cs, ty);
+        ctx.moveTo(tx, ty - cs); ctx.lineTo(tx, ty + cs);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 2: Left & Right Vertical Parallax Focus Scales
+  // ---------------------------------------------------------------------------
+  function drawVerticalFocusScales(state, phase) {
+    const scaleTop = 340;
+    const scaleBot = LH - 340; // 1100
+    const scaleH = scaleBot - scaleTop; // 760px
+    const tickSpacing = 26;
+
+    // Opposing smooth harmonic parallax drift (exact period 8.0s -> 100% seamless)
+    const leftDrift  = Math.sin(phase) * tickSpacing * 3.0;
+    const rightDrift = -Math.sin(phase) * tickSpacing * 3.0;
+
+    const sides = [
+      { x: SAFE_X + 46, dir: 1,  drift: leftDrift },
+      { x: LW - SAFE_X - 46, dir: -1, drift: rightDrift }
+    ];
+
+    ctx.save();
+
+    for (const side of sides) {
+      // Vertical fading datum hairline
+      const vGrad = ctx.createLinearGradient(0, scaleTop, 0, scaleBot);
+      vGrad.addColorStop(0.00, 'rgba(62, 86, 99, 0)');
+      vGrad.addColorStop(0.16, 'rgba(127, 166, 184, 0.45)');
+      vGrad.addColorStop(0.50, 'rgba(232, 240, 242, 0.65)');
+      vGrad.addColorStop(0.84, 'rgba(127, 166, 184, 0.45)');
+      vGrad.addColorStop(1.00, 'rgba(62, 86, 99, 0)');
+
+      ctx.strokeStyle = vGrad;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(side.x, scaleTop);
+      ctx.lineTo(side.x, scaleBot);
+      ctx.stroke();
+
+      // Parallax scrolling ticks
+      const offset = ((side.drift % tickSpacing) + tickSpacing) % tickSpacing;
+      const count = Math.ceil(scaleH / tickSpacing) + 2;
+
+      for (let i = -1; i <= count; i++) {
+        const y = scaleTop + i * tickSpacing + offset;
+        if (y < scaleTop || y > scaleBot) continue;
+
+        const edgeA = smoothstep(scaleTop, scaleTop + 120, y) * smoothstep(scaleBot, scaleBot - 120, y);
+        const distMid = Math.abs(y - CY);
+        const midBoost = 1 - smoothstep(0, 90, distMid);
+
+        // Determine deterministic major tick index relative to continuous drift
+        const virtualIdx = Math.round((y - side.drift - CY) / tickSpacing);
+        const isMajor = ((virtualIdx % 5) + 5) % 5 === 0;
+        const len = isMajor ? 22 : 11;
+
+        ctx.strokeStyle = isMajor ? COL_WHITE : COL_STEEL;
+        ctx.lineWidth = isMajor ? 1.8 : 1.15;
+        ctx.globalAlpha = edgeA * ((isMajor ? 0.68 : 0.42) + midBoost * 0.28);
+
+        ctx.beginPath();
+        ctx.moveTo(side.x, y);
+        ctx.lineTo(side.x + side.dir * len, y);
+        ctx.stroke();
+      }
+
+      // Fixed Amber triangular vernier index at vertical center CY
+      const tipX = side.x + side.dir * 28;
+      ctx.fillStyle = COL_AMBER;
+      ctx.globalAlpha = 0.82 + state.lockPulse * 0.18;
+      ctx.beginPath();
+      ctx.moveTo(tipX, CY);
+      ctx.lineTo(tipX + side.dir * 11, CY - 6.5);
+      ctx.lineTo(tipX + side.dir * 11, CY + 6.5);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 3: Top & Bottom Micro Chronology Rulers & Stepped Era Telemetry
+  // ---------------------------------------------------------------------------
+  function drawTopBottomStrips(state, phase) {
+    const topY = SAFE_Y + 26;
+    const botY = LH - SAFE_Y - 26;
+
+    ctx.save();
+
+    // 3A. Top centered micro-ruler
+    const rulerHalfW = 340;
+    const rGrad = ctx.createLinearGradient(CX - rulerHalfW, 0, CX + rulerHalfW, 0);
+    rGrad.addColorStop(0.0, 'rgba(62, 86, 99, 0)');
+    rGrad.addColorStop(0.2, 'rgba(127, 166, 184, 0.50)');
+    rGrad.addColorStop(0.5, 'rgba(232, 240, 242, 0.72)');
+    rGrad.addColorStop(0.8, 'rgba(127, 166, 184, 0.50)');
+    rGrad.addColorStop(1.0, 'rgba(62, 86, 99, 0)');
+
+    ctx.strokeStyle = rGrad;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(CX - rulerHalfW, topY);
+    ctx.lineTo(CX + rulerHalfW, topY);
+    ctx.stroke();
+
+    for (let i = -16; i <= 16; i++) {
+      const x = CX + i * 20;
+      const a = 1 - Math.abs(i) / 17;
+      const isMajor = i % 4 === 0;
+      ctx.strokeStyle = i === 0 ? COL_AMBER : isMajor ? COL_WHITE : COL_SLATE;
+      ctx.lineWidth = i === 0 ? 2.0 : isMajor ? 1.5 : 1.0;
+      ctx.globalAlpha = a * (i === 0 ? 0.95 : isMajor ? 0.70 : 0.45);
+      ctx.beginPath();
+      ctx.moveTo(x, topY - (isMajor ? 10 : 5));
+      ctx.lineTo(x, topY + (isMajor ? 10 : 5));
+      ctx.stroke();
+    }
+
+    // Top-left & top-right pure optical telemetry
+    const focusMetric = 50.0 + Math.sin(phase) * 12.5;
+    drawTabularMono(focusMetric.toFixed(2).padStart(5, '0'), SAFE_X + 106, topY + 2, 20, COL_STEEL, 0.78, 'left');
+
+    const degVal = ((phase / TAU) * 360) % 360;
+    drawTabularMono(degVal.toFixed(1).padStart(5, '0') + '°', LW - SAFE_X - 106, topY + 2, 20, COL_STEEL, 0.78, 'right');
+
+    // Subtle breathing dot
+    ctx.fillStyle = COL_AMBER;
+    ctx.globalAlpha = 0.55 + 0.35 * Math.sin(phase * 2);
+    ctx.beginPath();
+    ctx.arc(SAFE_X + 86, topY + 2, 3.2, 0, TAU);
+    ctx.fill();
+
+    // 3B. Bottom centered 4-beat stepped era indicator bar (I, II, III, IV)
+    const romans = ['I', 'II', 'III', 'IV'];
+    const beatSpacing = 84;
+    const startX = CX - beatSpacing * 1.5;
+
+    for (let i = 0; i < 4; i++) {
+      const bx = startX + i * beatSpacing;
+      const isCur = i === state.steppedBeat;
+
+      // Connecting dashed hairline between beats
+      if (i < 3) {
+        ctx.strokeStyle = COL_SLATE;
+        ctx.lineWidth = 1.2;
+        ctx.globalAlpha = 0.55;
+        ctx.setLineDash([3, 6]);
+        ctx.beginPath();
+        ctx.moveTo(bx + 14, botY);
+        ctx.lineTo(bx + beatSpacing - 14, botY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Hollow node beat marker
+      ctx.strokeStyle = isCur ? COL_AMBER : COL_STEEL;
+      ctx.lineWidth = isCur ? 2.2 : 1.4;
+      ctx.globalAlpha = isCur ? 0.96 : 0.52;
+      ctx.beginPath();
+      ctx.arc(bx, botY, isCur ? 7.5 : 5.0, 0, TAU);
+      ctx.stroke();
+
+      if (isCur) {
+        ctx.fillStyle = COL_AMBER;
+        ctx.globalAlpha = 0.95;
+        ctx.beginPath();
+        ctx.arc(bx, botY, 2.6, 0, TAU);
+        ctx.fill();
+      }
+
+      drawTabularMono(romans[i], bx, botY - 24, 15, isCur ? COL_AMBER : COL_STEEL, isCur ? 0.95 : 0.52, 'center');
+    }
+
+    // Bottom-right Stepped Era Serif Index (01 / 02 / 03 / 04) + optical bracket
+    const eraStr = String(state.steppedBeat + 1).padStart(2, '0');
+    const erX = LW - SAFE_X - 164;
+    const erY = botY - 4;
+
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.55 + state.lockPulse * 0.35;
+    ctx.beginPath();
+    ctx.moveTo(erX - 38, erY - 26);
+    ctx.lineTo(erX - 48, erY - 26);
+    ctx.lineTo(erX - 48, erY + 26);
+    ctx.lineTo(erX - 38, erY + 26);
+    ctx.moveTo(erX + 38, erY - 26);
+    ctx.lineTo(erX + 48, erY - 26);
+    ctx.lineTo(erX + 48, erY + 26);
+    ctx.lineTo(erX + 38, erY + 26);
+    ctx.stroke();
+
+    ctx.fillStyle = COL_WHITE;
+    ctx.globalAlpha = 0.92;
+    ctx.font = `400 44px ${FONT_SERIF}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(eraStr, erX, erY + 2);
+
+    // Bottom-left matching lock status bar (pure geometric focus sharpness bar)
+    const barX = SAFE_X + 108;
+    const barW = 128;
+    ctx.strokeStyle = COL_SLATE;
+    ctx.lineWidth = 2.0;
+    ctx.globalAlpha = 0.65;
+    ctx.beginPath();
+    ctx.moveTo(barX, botY);
+    ctx.lineTo(barX + barW, botY);
+    ctx.stroke();
+
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 2.6;
+    ctx.globalAlpha = 0.88;
+    ctx.beginPath();
+    ctx.moveTo(barX, botY);
+    ctx.lineTo(barX + barW * state.lockFactor, botY);
+    ctx.stroke();
+
+    drawTabularMono(
+      (state.lockFactor * 100).toFixed(0).padStart(3, '0') + '%',
+      barX,
+      botY - 20,
+      14,
+      state.lockFactor > 0.85 ? COL_AMBER : COL_STEEL,
+      0.78,
+      'left'
+    );
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Layer 4: Central Split-Prism Optical Focus Reticle (Open Center for Footage)
+  // ---------------------------------------------------------------------------
+  function drawSplitPrismReticle(state, phase) {
+    ctx.save();
+    ctx.translate(CX, CY);
+
+    const outerR = 124 * (1.0 + state.followDefocus * 0.14);
+    const amberR = 92 * (1.0 + state.defocus * 0.18);
+    const prismR = 46;
+
+    // 4A. Expanding Concentric Lock-On Ripple Ring
+    if (state.isRippling) {
+      const ru = easeOutStrong(state.rippleU);
+      const ripR = 92 + ru * 118;
+      ctx.strokeStyle = COL_AMBER;
+      ctx.lineWidth = 1.8 * (1 - ru * 0.55);
+      ctx.globalAlpha = (1 - ru) * 0.78;
+      ctx.beginPath();
+      ctx.arc(0, 0, ripR, 0, TAU);
+      ctx.stroke();
+    }
+
+    // 4B. Outer Dashed Focus-Ring Halo (follows with subtle lag)
+    ctx.save();
+    ctx.rotate(-phase * 0.5);
+    ctx.strokeStyle = COL_STEEL;
+    ctx.lineWidth = 1.4;
+    ctx.globalAlpha = 0.45 + state.lockFactor * 0.25;
+    ctx.setLineDash([5, 9]);
+    ctx.beginPath();
+    ctx.arc(0, 0, outerR, 0, TAU);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // 4C. Twin Opposing Amber Calibration Arcs (2-fold symmetric -> 180deg over 8s is 100% seamless)
+    ctx.save();
+    ctx.rotate(state.arcAngle);
+    ctx.strokeStyle = COL_AMBER;
+    ctx.lineWidth = 2.8;
+    ctx.globalAlpha = 0.72 + state.lockFactor * 0.28;
+
+    const arcSpan = (66 * Math.PI) / 180;
+    for (let s = 0; s < 2; s++) {
+      const base = s * Math.PI;
+      ctx.beginPath();
+      ctx.arc(0, 0, amberR, base - arcSpan * 0.5, base + arcSpan * 0.5);
+      ctx.stroke();
+
+      // Tiny radial lock tick at center of each amber arc
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(base) * (amberR - 8), Math.sin(base) * (amberR - 8));
+      ctx.lineTo(Math.cos(base) * (amberR + 8), Math.sin(base) * (amberR + 8));
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 4D. Classic Medium-Format Split-Prism Focusing Circle (inner center remains transparent!)
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.4;
+    ctx.globalAlpha = 0.48 + state.lockFactor * 0.35;
+    ctx.beginPath();
+    ctx.arc(0, 0, prismR, 0, TAU);
+    ctx.stroke();
+
+    // Split-prism horizontal shear line: upper & lower prism segments slide horizontally into dead-flush alignment on lock-on
+    const shearOffset = state.defocus * 14;
+    ctx.strokeStyle = state.lockFactor > 0.92 ? COL_AMBER : COL_WHITE;
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.72 + state.lockFactor * 0.28;
+
+    // Horizontal split line across the prism
+    ctx.beginPath();
+    ctx.moveTo(-prismR, 0);
+    ctx.lineTo(-10, 0);
+    ctx.moveTo(10, 0);
+    ctx.lineTo(prismR, 0);
+    ctx.stroke();
+
+    // Upper & lower split-image vertical alignment bars (converge to x=0 when sharp!)
+    ctx.beginPath();
+    ctx.moveTo(-shearOffset, -24);
+    ctx.lineTo(-shearOffset, -4);
+    ctx.moveTo(shearOffset, 4);
+    ctx.lineTo(shearOffset, 24);
+    ctx.stroke();
+
+    // 4E. Four Delicate Outer Crosshair Arms (keeping center completely clear)
+    ctx.strokeStyle = COL_WHITE;
+    ctx.lineWidth = 1.5;
+    ctx.globalAlpha = 0.52 + state.lockFactor * 0.28;
+    const armIn = outerR + 12;
+    const armOut = outerR + 54;
+    for (let q = 0; q < 4; q++) {
+      const a = q * HALF_PI;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      ctx.beginPath();
+      ctx.moveTo(ca * armIn, sa * armIn);
+      ctx.lineTo(ca * armOut, sa * armOut);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+    const phase = (t / LOOP_DURATION) * TAU;
+    const state = getFocusState(t);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // 1. Medium-format corner brackets & subtle rule-of-thirds marks
+    drawViewfinderPerimeter(state, phase);
+
+    // 2. Left & right opposing vertical parallax focus scales
+    drawVerticalFocusScales(state, phase);
+
+    // 3. Top & bottom micro chronology strips & stepped era index
+    drawTopBottomStrips(state, phase);
+
+    // 4. Central split-prism optical focus reticle
+    drawSplitPrismReticle(state, phase);
+  }
+
+  // Deterministic hooks for external HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setRenderResolution = (w, h) => {
+    syncResolution(w, h);
+    render(0);
+  };
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(0); // Sharp, locked medium-format viewfinder frame
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>

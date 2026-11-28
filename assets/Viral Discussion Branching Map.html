@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>4K Viral Discussion Branching Map — Anonymous Thread Series</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background-color: #00FF00;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background-color: #00FF00;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="2560" height="1440"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // Logical 2K design space (16:9). Automatically scales backing store to 4K (3840x2160)
+  // when rendered/captured in a 4K viewport or 2x DPR context.
+  const LW = 2560;
+  const LH = 1440;
+  const LOOP_DURATION = 12.0; // seconds — Growth (0.4-6.4s) -> Signal Pulse (6.4-8.8s) -> Reverse Prune (8.8-11.55s)
+  const TAU = Math.PI * 2;
+
+  // Locked Palette: Tactile Paper-Cut & Archival Collage Stack (Neo-Brutalist Editorial)
+  const COL_BG     = '#00FF00'; // Solid Chroma Key
+  const COL_PAPER  = '#F2EFE9'; // Warm Newsprint Paper
+  const COL_INK    = '#141414'; // Carbon Ink
+  const COL_ACCENT = '#E85D2A'; // Editorial Persimmon
+  const COL_GRAY   = '#C9C4B8'; // Warm Archival Gray
+
+  const FONT_DISPLAY = '"Arial Narrow", "Impact", "Helvetica Neue", "Arial", sans-serif';
+  const FONT_MONO    = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Consolas", ui-monospace, monospace';
+
+  // 3-Generation Horizontal Branching Tree (generous safe margins: x 190..2360, y 164..1276)
+  const ROOT = {
+    id: '01', x: 190, y: 560, w: 486, h: 320,
+    enterT: 0.40, enterDur: 0.72,
+    exitT: 10.72, exitDur: 0.76
+  };
+
+  const GEN2 = [
+    {
+      id: '02A', count: '042', x: 924, y: 280, w: 506, h: 256,
+      glyph: 'circle', bars: [0.80, 0.58],
+      lineT: 1.24, enterT: 1.72, exitT: 9.88
+    },
+    {
+      id: '02B', count: '068', x: 924, y: 904, w: 506, h: 256,
+      glyph: 'diamond', bars: [0.72, 0.88],
+      lineT: 1.56, enterT: 2.04, exitT: 9.72
+    }
+  ];
+
+  const GEN3 = [
+    {
+      id: '03A', parent: 0, count: '019', x: 1712, y: 164, w: 644, h: 214,
+      glyph: 'square', bars: [0.84, 0.54],
+      lineT: 2.84, enterT: 3.30, exitT: 9.16
+    },
+    {
+      id: '03B', parent: 0, count: '031', x: 1712, y: 444, w: 644, h: 214,
+      glyph: 'triangle', bars: [0.68, 0.82],
+      lineT: 3.30, enterT: 3.76, exitT: 9.02
+    },
+    {
+      id: '03C', parent: 1, count: '044', x: 1712, y: 782, w: 644, h: 214,
+      glyph: 'circle', bars: [0.76, 0.62],
+      lineT: 3.76, enterT: 4.22, exitT: 8.88
+    },
+    {
+      id: '03D', parent: 1, count: '058', x: 1712, y: 1062, w: 644, h: 214,
+      glyph: 'diamond', bars: [0.90, 0.70],
+      lineT: 4.22, enterT: 4.68, exitT: 8.74
+    }
+  ];
+
+  const LINE_DUR  = 0.50;
+  const CARD_DUR  = 0.58;
+  const EXIT_DUR  = 0.54;
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let renderScale = 1;
+
+  function syncResolution(forceW, forceH) {
+    let targetW = LW;
+    let targetH = LH;
+    if (forceW && forceH) {
+      targetW = forceW;
+      targetH = forceH;
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const effW = Math.round((rect.width || window.innerWidth || LW) * dpr);
+      if (effW > LW) {
+        targetW = 3840;
+        targetH = 2160;
+      }
+    }
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    renderScale = canvas.width / LW;
+  }
+
+  syncResolution();
+  window.addEventListener('resize', () => syncResolution());
+
+  // ---------------------------------------------------------------------------
+  // Deterministic Easing & Drawing Helpers (Zero Math.random)
+  // ---------------------------------------------------------------------------
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function cubicBezier(p1x, p1y, p2x, p2y, x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const cx = 3 * p1x;
+    const bx = 3 * (p2x - p1x) - cx;
+    const ax = 1 - cx - bx;
+    const cy = 3 * p1y;
+    const by = 3 * (p2y - p1y) - cy;
+    const ay = 1 - cy - by;
+
+    let t = x;
+    for (let i = 0; i < 6; i++) {
+      const xt = ((ax * t + bx) * t + cx) * t - x;
+      const dx = (3 * ax * t + 2 * bx) * t + cx;
+      if (Math.abs(dx) < 1e-6) break;
+      t -= xt / dx;
+      t = clamp01(t);
+    }
+    return ((ay * t + by) * t + cy) * t;
+  }
+
+  function easeOutStrong(u) {
+    return cubicBezier(0.23, 1.0, 0.32, 1.0, u);
+  }
+
+  function easeRetract(u) {
+    return cubicBezier(0.64, 0.0, 0.22, 1.0, u);
+  }
+
+  function drawBrutalistBox(x, y, w, h, fill, borderW = 4.5, shadowX = 14, shadowY = 14) {
+    if (shadowX !== 0 || shadowY !== 0) {
+      ctx.fillStyle = COL_INK;
+      ctx.fillRect(x + shadowX, y + shadowY, w, h);
+    }
+    ctx.fillStyle = fill;
+    ctx.fillRect(x, y, w, h);
+    if (borderW > 0) {
+      ctx.strokeStyle = COL_INK;
+      ctx.lineWidth = borderW;
+      ctx.strokeRect(x, y, w, h);
+    }
+  }
+
+  function drawTabularMono(text, x, y, size, color, align = 'left', weight = '700', charAdvance = 0.62) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.font = `${weight} ${size}px ${FONT_MONO}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+
+    const adv = size * charAdvance;
+    const totalW = text.length * adv;
+    let startX = x;
+    if (align === 'center') startX = x - totalW * 0.5 + adv * 0.5;
+    else if (align === 'left') startX = x + adv * 0.5;
+    else if (align === 'right') startX = x - totalW + adv * 0.5;
+
+    for (let i = 0; i < text.length; i++) {
+      ctx.fillText(text[i], startX + i * adv, y);
+    }
+    ctx.restore();
+  }
+
+  // Draw an orthogonal 3-segment polyline (right -> vertical -> right) with exact arc-length Line Drawing
+  function drawOrthoBranch(x0, y0, x1, y1, prog, pulsePos) {
+    if (prog <= 0.005) return;
+    const midX = (x0 + x1) * 0.5;
+    const seg1 = Math.abs(midX - x0);
+    const seg2 = Math.abs(y1 - y0);
+    const seg3 = Math.abs(x1 - midX);
+    const total = seg1 + seg2 + seg3;
+    const cur = prog * total;
+
+    function strokePathUpTo(dist, color, width) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineCap = 'square';
+      ctx.lineJoin = 'miter';
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      if (dist <= seg1) {
+        ctx.lineTo(x0 + dist, y0);
+      } else if (dist <= seg1 + seg2) {
+        ctx.lineTo(midX, y0);
+        const dirY = y1 >= y0 ? 1 : -1;
+        ctx.lineTo(midX, y0 + dirY * (dist - seg1));
+      } else {
+        ctx.lineTo(midX, y0);
+        ctx.lineTo(midX, y1);
+        ctx.lineTo(midX + (dist - seg1 - seg2), y1);
+      }
+      ctx.stroke();
+    }
+
+    // Main Carbon Ink branch
+    strokePathUpTo(cur, COL_INK, 5.5);
+
+    // Traveling Editorial Persimmon signal packet during Hold phase
+    if (pulsePos >= 0 && pulsePos <= 1 && prog >= 0.99) {
+      strokePathUpTo(pulsePos * total, COL_ACCENT, 5.5);
+
+      // Leading square packet riding along the branch
+      const pDist = pulsePos * total;
+      let px = x0, py = y0;
+      if (pDist <= seg1) {
+        px = x0 + pDist; py = y0;
+      } else if (pDist <= seg1 + seg2) {
+        px = midX; py = y0 + (y1 >= y0 ? 1 : -1) * (pDist - seg1);
+      } else {
+        px = midX + (pDist - seg1 - seg2); py = y1;
+      }
+      drawBrutalistBox(px - 8, py - 8, 16, 16, COL_ACCENT, 3, 0, 0);
+    }
+
+    // Junction elbow squares
+    if (cur >= seg1) {
+      drawBrutalistBox(midX - 7, y0 - 7, 14, 14, pulsePos > 0.3 ? COL_ACCENT : COL_PAPER, 3, 0, 0);
+    }
+    if (cur >= seg1 + seg2) {
+      drawBrutalistBox(midX - 7, y1 - 7, 14, 14, pulsePos > 0.7 ? COL_ACCENT : COL_PAPER, 3, 0, 0);
+    }
+  }
+
+  function drawGlyph(glyph, cx, cy) {
+    ctx.fillStyle = COL_PAPER;
+    if (glyph === 'circle') {
+      ctx.beginPath();
+      ctx.arc(cx, cy, 16, 0, TAU);
+      ctx.fill();
+    } else if (glyph === 'square') {
+      ctx.fillRect(cx - 14, cy - 14, 28, 28);
+    } else if (glyph === 'diamond') {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(Math.PI * 0.25);
+      ctx.fillRect(-13, -13, 26, 26);
+      ctx.restore();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - 17);
+      ctx.lineTo(cx + 18, cy + 14);
+      ctx.lineTo(cx - 18, cy + 14);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Card Renderers (100% Opaque Neo-Brutalist Paper-Cut)
+  // ---------------------------------------------------------------------------
+  function drawRootCard(t, holdPulse) {
+    const { x, y, w, h } = ROOT;
+    drawBrutalistBox(x, y, w, h, COL_ACCENT, 5, 18, 18);
+
+    // Header strip inside root card
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(x, y + 52, w, 4);
+    drawTabularMono('#01 // 01.00', x + 22, y + 27, 19, COL_INK, 'left');
+    drawTabularMono('00:00', x + w - 22, y + 27, 18, COL_INK, 'right');
+
+    // Pulsing geometric beacon on left
+    const bx = x + 78;
+    const by = y + 186;
+    ctx.fillStyle = COL_INK;
+    ctx.beginPath();
+    ctx.arc(bx, by, 44, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = COL_PAPER;
+    ctx.beginPath();
+    ctx.arc(bx, by, 18 + holdPulse * 6, 0, TAU);
+    ctx.fill();
+
+    // Oversized live cascading response ticker (001 -> 248)
+    const countVal = Math.min(248, Math.round(1 + clamp01((t - 1.2) / 5.4) * 247));
+    ctx.fillStyle = COL_PAPER;
+    ctx.font = `900 108px ${FONT_DISPLAY}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(countVal).padStart(3, '0'), x + 150, y + 168);
+
+    // Bold abstract copy bars underneath ticker
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(x + 152, y + 236, 260, 18);
+    ctx.fillStyle = COL_PAPER;
+    ctx.fillRect(x + 152, y + 266, 190, 12);
+  }
+
+  function drawSubCard(card, fill, isLit, revealU) {
+    if (revealU <= 0.005) return;
+
+    const { x, y, w, h } = card;
+    const sc = 0.94 + 0.06 * revealU;
+
+    ctx.save();
+    // 100%-opaque left-to-right clip-path reveal anchored at branch entry (zero Chroma Key green spill!)
+    const clipW = (w + 26) * revealU;
+    ctx.beginPath();
+    ctx.rect(x - 6, y - 6, clipW, h + 28);
+    ctx.clip();
+
+    ctx.translate(x, y + h * 0.5);
+    ctx.scale(sc, sc);
+    ctx.translate(-x, -(y + h * 0.5));
+
+    drawBrutalistBox(x, y, w, h, fill, 4.5, 14, 14);
+
+    // Top metadata header
+    const headH = 44;
+    ctx.fillStyle = isLit ? COL_ACCENT : (fill === COL_PAPER ? COL_GRAY : COL_PAPER);
+    ctx.fillRect(x + 2.5, y + 2.5, w - 5, headH - 2.5);
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(x, y + headH, w, 4);
+
+    drawTabularMono(`#${card.id}`, x + 20, y + headH * 0.5 + 1, 18, COL_INK, 'left');
+    drawTabularMono(`+${card.count}`, x + w - 20, y + headH * 0.5 + 1, 18, COL_INK, 'right');
+
+    // Left anonymous geometric avatar
+    const avS = 72;
+    const avX = x + 24;
+    const avY = y + headH + (h - headH - avS) * 0.5;
+    drawBrutalistBox(avX, avY, avS, avS, isLit ? COL_ACCENT : COL_INK, 3.5, 5, 5);
+    drawGlyph(card.glyph, avX + avS * 0.5, avY + avS * 0.5);
+
+    // Abstract editorial copy bars
+    const bx = avX + avS + 28;
+    const maxBW = w - (bx - x) - 34;
+    const midY = y + headH + (h - headH) * 0.5;
+    ctx.fillStyle = COL_INK;
+    ctx.fillRect(bx, midY - 22, maxBW * card.bars[0], 18);
+    ctx.fillStyle = fill === COL_PAPER ? COL_GRAY : COL_PAPER;
+    ctx.fillRect(bx, midY + 10, maxBW * card.bars[1], 13);
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Master Deterministic Render Function (12.0s Seamless Cycle)
+  // ---------------------------------------------------------------------------
+  function render(tSeconds) {
+    const t = ((tSeconds % LOOP_DURATION) + LOOP_DURATION) % LOOP_DURATION;
+
+    // Solid Chroma Key Background (#00FF00)
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = COL_BG;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+    // Signal wave racing across the completed tree during Hold [6.40s .. 8.70s]
+    const holdU = t >= 6.40 && t <= 8.70 ? (t - 6.40) / 2.30 : -1;
+    const holdPulse = holdU >= 0 ? Math.abs(Math.sin(holdU * Math.PI * 2)) : 0;
+
+    // Wave 1 (Root -> Gen2): holdU in [0.0 .. 0.45], Wave 2 (Gen2 -> Gen3): holdU in [0.40 .. 0.90]
+    const pulseGen2 = holdU >= 0 ? clamp01(holdU / 0.45) : -1;
+    const pulseGen3 = holdU >= 0.38 ? clamp01((holdU - 0.38) / 0.50) : -1;
+
+    // 1. Draw Gen1 -> Gen2 Branches
+    for (let i = 0; i < GEN2.length; i++) {
+      const c = GEN2[i];
+      let lProg = 0;
+      if (t >= c.lineT && t < c.lineT + LINE_DUR) {
+        lProg = easeOutStrong(clamp01((t - c.lineT) / LINE_DUR));
+      } else if (t >= c.lineT + LINE_DUR && t < c.exitT + 0.16) {
+        lProg = 1;
+      } else if (t >= c.exitT + 0.16 && t < c.exitT + 0.16 + LINE_DUR) {
+        lProg = 1 - easeRetract(clamp01((t - (c.exitT + 0.16)) / LINE_DUR));
+      }
+      drawOrthoBranch(ROOT.x + ROOT.w, ROOT.y + ROOT.h * 0.5, c.x, c.y + c.h * 0.5, lProg, pulseGen2);
+    }
+
+    // 2. Draw Gen2 -> Gen3 Branches
+    for (let i = 0; i < GEN3.length; i++) {
+      const c = GEN3[i];
+      const p = GEN2[c.parent];
+      let lProg = 0;
+      if (t >= c.lineT && t < c.lineT + LINE_DUR) {
+        lProg = easeOutStrong(clamp01((t - c.lineT) / LINE_DUR));
+      } else if (t >= c.lineT + LINE_DUR && t < c.exitT + 0.12) {
+        lProg = 1;
+      } else if (t >= c.exitT + 0.12 && t < c.exitT + 0.12 + LINE_DUR) {
+        lProg = 1 - easeRetract(clamp01((t - (c.exitT + 0.12)) / LINE_DUR));
+      }
+      drawOrthoBranch(p.x + p.w, p.y + p.h * 0.5, c.x, c.y + c.h * 0.5, lProg, pulseGen3);
+    }
+
+    // 3. Draw Trigger Root Card #01 (slides cleanly in/out from off-screen left at 100% opacity)
+    if (t >= ROOT.enterT && t <= ROOT.exitT + ROOT.exitDur) {
+      let rx = 0;
+      if (t < ROOT.enterT + ROOT.enterDur) {
+        const eu = easeOutStrong(clamp01((t - ROOT.enterT) / ROOT.enterDur));
+        rx = -760 * (1 - eu);
+      } else if (t >= ROOT.exitT) {
+        const xu = easeRetract(clamp01((t - ROOT.exitT) / ROOT.exitDur));
+        rx = -760 * xu;
+      }
+      ctx.save();
+      ctx.translate(rx, 0);
+      drawRootCard(t, holdPulse);
+      ctx.restore();
+    }
+
+    // 4. Draw Generation 2 Sub-Thread Cards
+    for (let i = 0; i < GEN2.length; i++) {
+      const c = GEN2[i];
+      let rev = 0;
+      if (t >= c.enterT && t < c.enterT + CARD_DUR) {
+        rev = easeOutStrong(clamp01((t - c.enterT) / CARD_DUR));
+      } else if (t >= c.enterT + CARD_DUR && t < c.exitT) {
+        rev = 1;
+      } else if (t >= c.exitT && t < c.exitT + EXIT_DUR) {
+        rev = 1 - easeRetract(clamp01((t - c.exitT) / EXIT_DUR));
+      }
+      const isLit = pulseGen2 > 0.85 && holdU < 0.88;
+      drawSubCard(c, COL_PAPER, isLit, rev);
+    }
+
+    // 5. Draw Generation 3 Response Cards
+    for (let i = 0; i < GEN3.length; i++) {
+      const c = GEN3[i];
+      let rev = 0;
+      if (t >= c.enterT && t < c.enterT + CARD_DUR) {
+        rev = easeOutStrong(clamp01((t - c.enterT) / CARD_DUR));
+      } else if (t >= c.enterT + CARD_DUR && t < c.exitT) {
+        rev = 1;
+      } else if (t >= c.exitT && t < c.exitT + EXIT_DUR) {
+        rev = 1 - easeRetract(clamp01((t - c.exitT) / EXIT_DUR));
+      }
+      const isLit = pulseGen3 > 0.85;
+      drawSubCard(c, COL_GRAY, isLit, rev);
+    }
+  }
+
+  // Deterministic hooks for external HTML-to-video frame-stepping engines
+  window.renderAtTime = render;
+  window.LOOP_DURATION = LOOP_DURATION;
+  window.setRenderResolution = (w, h) => {
+    syncResolution(w, h);
+    render(0);
+  };
+
+  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reducedMotion) {
+    render(7.4); // Show complete 3-generation branching discussion map calmly
+  } else {
+    let startTime = null;
+    function tick(now) {
+      if (startTime === null) startTime = now;
+      const elapsedSec = (now - startTime) * 0.001;
+      render(elapsedSec);
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+})();
+
+    // Global Hooks untuk Export Video (core/render.mjs / Playwright / FFmpeg)
+    window.DURATION_SEC = LOOP_DURATION;
+    window.DURATION = LOOP_DURATION;
+    window.TOTAL_FRAMES = Math.round(60 * LOOP_DURATION);
+    window.assetReady = true;
+
+    window.renderFrame = function (frameIndex, totalFrames = window.TOTAL_FRAMES) {
+      const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || 12;
+      const t = (frameIndex / totalFrames) * dur;
+      if (typeof window.renderAtTime === 'function') {
+        window.renderAtTime(t);
+      } else if (typeof render === 'function') {
+        render(t);
+      }
+    };
+</script>
+</body>
+</html>
