@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       asset:
-        description: 'Target: "all" (semua 40 aset), "topo" (Isometric Cartography), "chrono" (Timeline Trackers), "feed" (Attention Economy), "thread" (Social Signals), "splitflap" (Market Microstructure), "thermal" (Thermal Dither Ledger), "science" (Swiss Editorial & Instruments), atau nama konsep spesifik'
+        description: 'Target render: "all" (seluruh aset di folder assets/), atau nama file / kata kunci pencarian spesifik'
         required: false
         default: 'all'
       duration:
-        description: 'Durasi video dalam detik (kosongkan untuk default bawaan aset: 8s, 10s, 12s, 14s, 16s, 18s, 20s, 24s, 32s)'
+        description: 'Durasi video dalam detik (kosongkan untuk default bawaan aset)'
         required: false
         default: ''
       bg:
@@ -52,20 +52,6 @@ jobs:
           if [ -z "$ASSET_INPUT" ] || [ "$ASSET_INPUT" = "all" ]; then
             # Ambil seluruh file .html di folder assets/
             FILES=$(find assets -maxdepth 1 -name "*.html" -type f | sort)
-          elif [ "$ASSET_INPUT" = "topo" ] || [ "$ASSET_INPUT" = "cartography" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Isometric*" -o -name "*Elevation*" -o -name "*Stratum*" -o -name "*Topo*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "chrono" ] || [ "$ASSET_INPUT" = "reticle" ] || [ "$ASSET_INPUT" = "timeline" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Decade*" -o -name "*Radial Chronology*" -o -name "*Era Comparison*" -o -name "*Waypoint & Chronology*" -o -name "*Viewfinder*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "feed" ] || [ "$ASSET_INPUT" = "papercut" ] || [ "$ASSET_INPUT" = "attention" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Feed Reel*" -o -name "*Overload Card*" -o -name "*Doomscroll*" -o -name "*Attention Deck*" -o -name "*Feed Strip*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "thread" ] || [ "$ASSET_INPUT" = "chat" ] || [ "$ASSET_INPUT" = "dialogue" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Reply Thread*" -o -name "*Chat Exchange*" -o -name "*Burst & Ping*" -o -name "*Discussion Branching*" -o -name "*Speech-Card*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "splitflap" ] || [ "$ASSET_INPUT" = "market" ] || [ "$ASSET_INPUT" = "fintech" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Order Book*" -o -name "*Liquidity Spread*" -o -name "*Tick Tape*" -o -name "*Histogram*" -o -name "*Mechanical Shutter*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "thermal" ] || [ "$ASSET_INPUT" = "ledger" ] || [ "$ASSET_INPUT" = "dither" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Heatmap Waterfall*" -o -name "*Receipt Ledger*" -o -name "*Correlation Node*" -o -name "*Liquidity Clock*" -o -name "*Bayer Dither*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "science" ] || [ "$ASSET_INPUT" = "geo" ] || [ "$ASSET_INPUT" = "astronomy" ] || [ "$ASSET_INPUT" = "instruments" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Cartography*" -o -name "*Meridian*" -o -name "*Epicycle*" -o -name "*Projection*" -o -name "*Circle Arcs*" -o -name "*Oscilloscope*" -o -name "*Spectrum Analyzer*" -o -name "*Seismograph*" -o -name "*Collimator*" -o -name "*Vernier*" \) -type f | sort)
           else
             # Single asset atau pola kustom
             if [ -f "$ASSET_INPUT" ]; then
@@ -75,7 +61,10 @@ jobs:
             elif [ -f "assets/${ASSET_INPUT}.html" ]; then
               FILES="assets/${ASSET_INPUT}.html"
             else
-              MATCHES=$(find assets -maxdepth 1 -name "*$ASSET_INPUT*" -type f | sort)
+              MATCHES=$(find assets -maxdepth 1 -name "*$ASSET_INPUT*.html" -type f | sort)
+              if [ -z "$MATCHES" ]; then
+                MATCHES=$(find assets -maxdepth 1 -name "*$ASSET_INPUT*" -type f | sort)
+              fi
               if [ -n "$MATCHES" ]; then
                 FILES="$MATCHES"
               else
@@ -83,6 +72,11 @@ jobs:
                 exit 1
               fi
             fi
+          fi
+
+          if [ -z "$FILES" ]; then
+            echo "Error: Tidak ada file .html ditemukan di folder assets/ untuk dirender."
+            exit 1
           fi
 
           COUNT=$(echo "$FILES" | grep -c . || true)
@@ -184,16 +178,12 @@ jobs:
           merge-multiple: true
           path: all-rendered-videos
 
-      - name: Sertakan Metadata Adobe Stock CSV jika Ada
+      - name: Sertakan File Metadata CSV jika Ada
         run: |
-          if [ -f "metadata/adobe_stock_metadata.csv" ]; then
-            cp metadata/adobe_stock_metadata.csv all-rendered-videos/
-          fi
-          if [ -f "metadata/adobe_stock_metadata_with_notes.csv" ]; then
-            cp metadata/adobe_stock_metadata_with_notes.csv all-rendered-videos/
-          fi
-          if [ -f "metadata/validation_report.md" ]; then
-            cp metadata/validation_report.md all-rendered-videos/
+          shopt -s nullglob
+          csv_files=(metadata/*.csv metadata/*.md)
+          if [ ${#csv_files[@]} -gt 0 ]; then
+            cp "${csv_files[@]}" all-rendered-videos/
           fi
           echo "Daftar file dalam paket all-rendered-videos:"
           ls -la all-rendered-videos/
