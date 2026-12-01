@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Archival Contact-Sheet B-Roll Frame Strip</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=IBM+Plex+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Neo-Brutalist Archival Card & Editorial Print
+      const C_CHROMA = "#00FF00";
+      const C_CREAM = "#F5F0E6";
+      const C_INK = "#141413";
+      const C_COBALT = "#1E4DD8";
+      const C_OCHRE = "#D9A404";
+
+      const FONT_DISPLAY = '"Archivo Black", "Arial Black", Impact, sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+      const MONTHS = [
+        { num: "01", short: "JAN", full: "JANUARY",   days: "31D", q: "Q1", qIdx: 0 },
+        { num: "02", short: "FEB", full: "FEBRUARY",  days: "28D", q: "Q1", qIdx: 0 },
+        { num: "03", short: "MAR", full: "MARCH",     days: "31D", q: "Q1", qIdx: 0 },
+        { num: "04", short: "APR", full: "APRIL",     days: "30D", q: "Q2", qIdx: 1 },
+        { num: "05", short: "MAY", full: "MAY",       days: "31D", q: "Q2", qIdx: 1 },
+        { num: "06", short: "JUN", full: "JUNE",      days: "30D", q: "Q2", qIdx: 1 },
+        { num: "07", short: "JUL", full: "JULY",      days: "31D", q: "Q3", qIdx: 2 },
+        { num: "08", short: "AUG", full: "AUGUST",    days: "31D", q: "Q3", qIdx: 2 },
+        { num: "09", short: "SEP", full: "SEPTEMBER", days: "30D", q: "Q3", qIdx: 2 },
+        { num: "10", short: "OCT", full: "OCTOBER",   days: "31D", q: "Q4", qIdx: 3 },
+        { num: "11", short: "NOV", full: "NOVEMBER",  days: "30D", q: "Q4", qIdx: 3 },
+        { num: "12", short: "DEC", full: "DECEMBER",  days: "31D", q: "Q4", qIdx: 3 }
+      ];
+
+      // Timing (12.0s stepped slide-projector seamless loop — 1.0s per month frame)
+      const LOOP_SEC = 12.0;
+
+      // Contact-sheet strip geometry (centered vertically with generous 240px safe margins)
+      const STRIP_Y = 230;
+      const STRIP_H = 980;
+      const SPROCKET_BAND = 66;
+      const CARD_W = 980;
+      const CARD_H = 776;
+      const CARD_Y = STRIP_Y + (STRIP_H - CARD_H) / 2; // 332
+      const PITCH = 1040;                              // Exact horizontal spacing between frames
+      const CYCLE_W = MONTHS.length * PITCH;           // 12480px exact loop period
+      const SPROCKET_PITCH = 80;                       // Divides PITCH (1040 / 80 = 13) evenly!
+      const STROKE = 5;
+
+      const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const easeInOutQuart = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
+      };
+
+      // Draw a single archival contact-sheet frame with a real #00FF00 Chroma Key cutout window
+      function drawFrameCard(mIdx, centerX) {
+        const m = MONTHS[mIdx];
+        const x = centerX - CARD_W / 2;
+        const y = CARD_Y;
+        const isCobalt = m.qIdx % 2 === 0;
+
+        // 1. Cream Archival Card Body
+        ctx.fillStyle = C_CREAM;
+        ctx.fillRect(x, y, CARD_W, CARD_H);
+
+        // 2. Top Header Strip (h = 68px)
+        const topH = 68;
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(x, y + topH);
+        ctx.lineTo(x + CARD_W, y + topH);
+        ctx.stroke();
+
+        // Quarter badge box on top-left
+        const qW = 92;
+        ctx.fillStyle = isCobalt ? C_COBALT : C_OCHRE;
+        ctx.fillRect(x, y, qW, topH);
+        ctx.beginPath();
+        ctx.moveTo(x + qW, y);
+        ctx.lineTo(x + qW, y + topH);
+        ctx.stroke();
+
+        ctx.fillStyle = isCobalt ? C_CREAM : C_INK;
+        ctx.font = `400 30px ${FONT_DISPLAY}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(m.q, x + qW / 2, y + topH / 2 + 2);
+
+        // Frame index + Month full name
+        ctx.fillStyle = C_INK;
+        ctx.font = `700 22px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText(`FRAME ${m.num}  //  ${m.full}`, x + qW + 24, y + topH / 2 + 1);
+
+        ctx.textAlign = "right";
+        ctx.fillText(`${m.days} · 35MM`, x + CARD_W - 24, y + topH / 2 + 1);
+
+        // 3. Real #00FF00 Chroma Key B-Roll Cutout Window (16:9 friendly interior)
+        const winPadX = 32;
+        const winPadTop = 26;
+        const winW = CARD_W - winPadX * 2; // 916px
+        const winH = 524;                  // ~1.75:1 aspect (fits 16:9 clips cleanly!)
+        const winX = x + winPadX;
+        const winY = y + topH + winPadTop;
+
+        // Pure #00FF00 interior knockout so editor drops photo/video directly behind!
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(winX, winY, winW, winH);
+
+        // Crisp thick Ink Black inner frame around cutout window
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 5;
+        ctx.strokeRect(winX, winY, winW, winH);
+
+        // 4. Bottom Archival Caption Strip
+        const botTop = winY + winH + 24;
+        const botMidY = botTop + (y + CARD_H - botTop) / 2;
+
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(x, botTop);
+        ctx.lineTo(x + CARD_W, botTop);
+        ctx.stroke();
+
+        // Bold month code on bottom-left
+        ctx.fillStyle = C_COBALT;
+        ctx.font = `400 54px ${FONT_DISPLAY}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(m.num, x + 32, botMidY + 2);
+
+        ctx.fillStyle = C_INK;
+        ctx.fillText(m.short, x + 126, botMidY + 2);
+
+        // 12-Month Reel Progress Boxes on bottom-right
+        const bW = 20;
+        const bH = 26;
+        const bGap = 8;
+        const totalW = 12 * bW + 11 * bGap;
+        const sx = x + CARD_W - 32 - totalW;
+        const sy = botMidY - bH / 2;
+
+        for (let i = 0; i < 12; i++) {
+          const bx = sx + i * (bW + bGap);
+          if (i < mIdx) ctx.fillStyle = C_INK;
+          else if (i === mIdx) ctx.fillStyle = isCobalt ? C_COBALT : C_OCHRE;
+          else ctx.fillStyle = C_CREAM;
+
+          ctx.fillRect(bx, sy, bW, bH);
+          ctx.strokeStyle = C_INK;
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(bx, sy, bW, bH);
+        }
+
+        // 5. Outer Crisp Card Border
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = STROKE;
+        ctx.strokeRect(x + STROKE / 2, y + STROKE / 2, CARD_W - STROKE, CARD_H - STROKE);
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+
+        // Stepped slide-projector advance: 1.0s per frame
+        // 0.00 -> 0.56: Crisp hold with active frame dead-center at x = 1280
+        // 0.56 -> 0.96: Brisk advance left by 1 * PITCH (easeInOutQuart)
+        // 0.96 -> 1.00: Locked on next frame -> 100% seamless handoff!
+        const frameIdx = Math.floor(sec) % MONTHS.length;
+        const u = sec - Math.floor(sec);
+        const stepP = u < 0.56 ? 0 : u < 0.96 ? easeInOutQuart((u - 0.56) / 0.40) : 1;
+        const scrollX = (frameIdx + stepP) * PITCH;
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #00FF00 Chroma Key Background
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Hard Offset Shadow behind Film Strip (100% solid Ink Black)
+        ctx.fillStyle = C_INK;
+        ctx.fillRect(0, STRIP_Y + 20, LOGICAL_W, STRIP_H);
+
+        // 3. Dark Ink Film-Strip Backing Rail
+        ctx.fillStyle = C_INK;
+        ctx.fillRect(0, STRIP_Y, LOGICAL_W, STRIP_H);
+
+        // 4. Real #00FF00 Rectangular Film Sprocket Holes along Top & Bottom Rails
+        const sprockOffset = ((-scrollX % SPROCKET_PITCH) + SPROCKET_PITCH) % SPROCKET_PITCH;
+        const spW = 34;
+        const spH = 24;
+        const topSpY = STRIP_Y + (SPROCKET_BAND - spH) / 2 + 2;
+        const botSpY = STRIP_Y + STRIP_H - SPROCKET_BAND + (SPROCKET_BAND - spH) / 2 - 2;
+
+        for (let sx = sprockOffset - SPROCKET_PITCH; sx < LOGICAL_W + SPROCKET_PITCH; sx += SPROCKET_PITCH) {
+          ctx.fillStyle = C_CHROMA;
+          ctx.fillRect(sx - spW / 2, topSpY, spW, spH);
+          ctx.fillRect(sx - spW / 2, botSpY, spW, spH);
+        }
+
+        // 5. Render Visible Contact-Sheet Frames (modulo CYCLE_W)
+        const baseCenterX = LOGICAL_W / 2; // 1280
+        const normScroll = ((scrollX % CYCLE_W) + CYCLE_W) % CYCLE_W;
+
+        for (let cycleShift = -1; cycleShift <= 1; cycleShift++) {
+          for (let i = 0; i < MONTHS.length; i++) {
+            const cx = baseCenterX + i * PITCH - normScroll + cycleShift * CYCLE_W;
+            if (cx + CARD_W / 2 < -40 || cx - CARD_W / 2 > LOGICAL_W + 40) continue;
+            drawFrameCard(i, cx);
+          }
+        }
+
+        // 6. Stationary Center Gate Registration Pointers (Acid Ochre at x = 1280)
+        const cx = LOGICAL_W / 2;
+        const triW = 24;
+        const triH = 26;
+
+        // Top downward pointer
+        ctx.fillStyle = C_OCHRE;
+        ctx.beginPath();
+        ctx.moveTo(cx - triW, STRIP_Y - 10);
+        ctx.lineTo(cx + triW, STRIP_Y - 10);
+        ctx.lineTo(cx, STRIP_Y + triH - 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        // Bottom upward pointer
+        ctx.fillStyle = C_OCHRE;
+        ctx.beginPath();
+        ctx.moveTo(cx - triW, STRIP_Y + STRIP_H + 10);
+        ctx.lineTo(cx + triW, STRIP_Y + STRIP_H + 10);
+        ctx.lineTo(cx, STRIP_Y + STRIP_H - triH + 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4;
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

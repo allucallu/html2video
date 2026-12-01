@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Horizontal Annual Timeline Scrubber</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to true 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Swiss Editorial Broadcast & Financial Data
+      const C_BG = "#000000";
+      const C_PAPER = "#F4F3EE";
+      const C_SILVER = "#9A9E9F";
+      const C_SLATE = "#4A525A";
+      const C_SLATE_DIM = "#2C3136";
+      const C_VERMILION = "#E63926";
+
+      const FONT_SANS = '"Inter", "Helvetica Neue", Helvetica, Arial, sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+      // Timeline Data (Evergreen — no locked year)
+      const MONTHS = [
+        { short: "JAN", full: "JANUARY",   days: 31, startDay: 1,   q: 1 },
+        { short: "FEB", full: "FEBRUARY",  days: 28, startDay: 32,  q: 1 },
+        { short: "MAR", full: "MARCH",     days: 31, startDay: 60,  q: 1 },
+        { short: "APR", full: "APRIL",     days: 30, startDay: 91,  q: 2 },
+        { short: "MAY", full: "MAY",       days: 31, startDay: 121, q: 2 },
+        { short: "JUN", full: "JUNE",      days: 30, startDay: 152, q: 2 },
+        { short: "JUL", full: "JULY",      days: 31, startDay: 182, q: 3 },
+        { short: "AUG", full: "AUGUST",    days: 31, startDay: 213, q: 3 },
+        { short: "SEP", full: "SEPTEMBER", days: 30, startDay: 244, q: 3 },
+        { short: "OCT", full: "OCTOBER",   days: 31, startDay: 274, q: 4 },
+        { short: "NOV", full: "NOVEMBER",  days: 30, startDay: 305, q: 4 },
+        { short: "DEC", full: "DECEMBER",  days: 31, startDay: 335, q: 4 }
+      ];
+
+      // Timing constants (12.0s deterministic seamless loop)
+      const LOOP_SEC = 12.0;
+      const SWEEP_END = 10.8;    // 0.9s per month * 12 months
+      const HOLD_END = 11.2;     // 0.4s completion hold & pulse
+      // 11.2s -> 12.0s (0.8s): continuity reset wipe
+
+      // Layout geometry (2K logical coordinates, strict broadcast safe margins)
+      const SAFE_X = 160;
+      const TRACK_L = SAFE_X;
+      const TRACK_R = LOGICAL_W - SAFE_X; // 2400
+      const TRACK_W = TRACK_R - TRACK_L;  // 2240
+      const MONTH_W = TRACK_W / 12;
+
+      const HEADER_Y = 1018;
+      const TOP_RULE_Y = 1054;
+      const AXIS_Y = 1164;
+      const LABEL_Y = 1244;
+      const BRACKET_Y = 1278;
+
+      // Easing functions (pure mathematical, deterministic)
+      const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const easeOutQuart = (t) => 1 - Math.pow(1 - clamp01(t), 4);
+      const easeInOutQuart = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
+      };
+      const easeInOutQuint = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 16 * x * x * x * x * x : 1 - Math.pow(-2 * x + 2, 5) / 2;
+      };
+
+      // Blend continuous forward drift with crisp Swiss detent at each month boundary
+      function editorialMonthEase(u) {
+        return 0.30 * u + 0.70 * easeOutQuart(u);
+      }
+
+      // Draw monospaced string with exact fixed character advance (tabular guarantee)
+      function drawTabularText(text, x, y, charStep, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * charStep;
+        else if (align === "center") startX = x - ((len - 1) * charStep) / 2;
+
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * charStep, y);
+        }
+      }
+
+      // Compute exact deterministic state at time sec in [0, LOOP_SEC)
+      function computeState(sec) {
+        const t = ((sec % LOOP_SEC) + LOOP_SEC) % LOOP_SEC;
+
+        if (t < SWEEP_END) {
+          const rawMonthFloat = (t / SWEEP_END) * 12; // 0 .. 12
+          const mIdx = Math.min(11, Math.floor(rawMonthFloat));
+          const u = rawMonthFloat - mIdx; // 0 .. 1 within month
+          const easedProgress = (mIdx + editorialMonthEase(u)) / 12; // 0 .. 1
+
+          const dayFloat = 1 + easedProgress * 364;
+          const dayInt = Math.min(365, Math.max(1, Math.round(dayFloat)));
+          const pct = easedProgress * 100;
+
+          return {
+            phase: "sweep",
+            headFrac: easedProgress,
+            tailFrac: 0,
+            monthIdx: mIdx,
+            monthLocalU: u,
+            quarter: MONTHS[mIdx].q,
+            dayInt,
+            pct,
+            pulse: 0,
+            resetFrac: 0
+          };
+        }
+
+        if (t < HOLD_END) {
+          const holdU = (t - SWEEP_END) / (HOLD_END - SWEEP_END); // 0 .. 1
+          const pulse = Math.sin(holdU * Math.PI); // smooth 0 -> 1 -> 0
+          return {
+            phase: "hold",
+            headFrac: 1,
+            tailFrac: 0,
+            monthIdx: 11,
+            monthLocalU: 1,
+            quarter: 4,
+            dayInt: 365,
+            pct: 100.0,
+            pulse,
+            resetFrac: 0
+          };
+        }
+
+        // Continuity Reset Wipe (11.2s -> 12.0s)
+        const r = (t - HOLD_END) / (LOOP_SEC - HOLD_END); // 0 .. 1
+        const wipeTail = easeInOutQuart(r);         // progress bar tail sweeps out to right
+        const needleReturn = 1 - easeInOutQuint(r); // needle glides cleanly back to JAN
+
+        const dayInt = Math.max(1, Math.round(1 + needleReturn * 364));
+        const pct = needleReturn * 100;
+        const mIdx = Math.min(11, Math.floor(needleReturn * 11.999));
+
+        return {
+          phase: "reset",
+          headFrac: 1,
+          tailFrac: wipeTail,
+          needleFrac: needleReturn,
+          monthIdx: mIdx,
+          monthLocalU: 0,
+          quarter: MONTHS[mIdx].q,
+          dayInt,
+          pct,
+          pulse: 0,
+          resetFrac: r
+        };
+      }
+
+      function render(timeMs) {
+        const sec = timeMs / 1000;
+        const st = computeState(sec);
+        const needleFrac = st.phase === "reset" ? st.needleFrac : st.headFrac;
+        const needleX = TRACK_L + needleFrac * TRACK_W;
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 background for Screen / Add / Luma Matte compositing
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Top Editorial Header Row (Quarter Badge, Active Month, Tabular Readout)
+        ctx.textBaseline = "middle";
+
+        // Quarter badge box (crisp vermilion hairline frame + bold Q1-Q4)
+        const badgeW = 74;
+        const badgeH = 42;
+        const badgeX = TRACK_L;
+        const badgeY = HEADER_Y - badgeH / 2;
+
+        ctx.strokeStyle = C_VERMILION;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(badgeX + 1, badgeY + 1, badgeW - 2, badgeH - 2);
+
+        // Subtle vermilion accent block on left inside badge
+        ctx.fillStyle = C_VERMILION;
+        ctx.fillRect(badgeX + 1, badgeY + 1, 8, badgeH - 2);
+
+        ctx.fillStyle = C_PAPER;
+        ctx.font = `600 22px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillText(`Q${st.quarter}`, badgeX + badgeW / 2 + 4, HEADER_Y + 1);
+
+        // Vertical hairline divider
+        const divX = badgeX + badgeW + 24;
+        ctx.strokeStyle = C_SLATE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(divX, HEADER_Y - 16);
+        ctx.lineTo(divX, HEADER_Y + 16);
+        ctx.stroke();
+
+        // Active Month Full Name with subtle vertical reveal on month transition (mIdx > 0 for zero seam at t=0)
+        const monthObj = MONTHS[st.monthIdx];
+        const enterReveal =
+          st.phase === "sweep" && st.monthIdx > 0
+            ? easeOutQuart(Math.min(1, st.monthLocalU / 0.22))
+            : 1;
+        const textShiftY = (1 - enterReveal) * 10;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(divX + 20, HEADER_Y - 26, 460, 52);
+        ctx.clip();
+
+        ctx.fillStyle = C_PAPER;
+        ctx.globalAlpha = 0.25 + 0.75 * enterReveal;
+        ctx.font = `600 32px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.fillText(monthObj.full, divX + 24, HEADER_Y + 1 + textShiftY);
+
+        // Month index tag next to full name (e.g. 01/12)
+        const monthNameW = ctx.measureText(monthObj.full).width;
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `400 20px ${FONT_MONO}`;
+        const mNumStr = String(st.monthIdx + 1).padStart(2, "0");
+        ctx.fillText(`${mNumStr} / 12`, divX + 46 + monthNameW, HEADER_Y + 3 + textShiftY);
+        ctx.restore();
+
+        // Right-aligned Tabular Metadata Readout: DAY 001 / 365  |  00.0%
+        const pctStr = st.pct.toFixed(1).padStart(5, " ");
+        const dayStr = String(st.dayInt).padStart(3, "0");
+
+        // Percentage readout (far right)
+        ctx.fillStyle = st.phase === "hold" ? C_VERMILION : C_PAPER;
+        ctx.font = `500 26px ${FONT_MONO}`;
+        drawTabularText(`${pctStr}%`, TRACK_R - 10, HEADER_Y + 1, 16.5, "right");
+
+        // Divider between DAY and PCT
+        const metaDivX = TRACK_R - 144;
+        ctx.strokeStyle = C_SLATE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(metaDivX, HEADER_Y - 14);
+        ctx.lineTo(metaDivX, HEADER_Y + 14);
+        ctx.stroke();
+
+        // "/ 365" muted
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `400 22px ${FONT_MONO}`;
+        drawTabularText("/ 365", metaDivX - 30, HEADER_Y + 2, 13.8, "right");
+
+        // "001" active day bright
+        ctx.fillStyle = C_PAPER;
+        ctx.font = `600 26px ${FONT_MONO}`;
+        drawTabularText(dayStr, metaDivX - 114, HEADER_Y + 1, 16.5, "right");
+
+        // "DAY" label
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `500 18px ${FONT_SANS}`;
+        ctx.textAlign = "right";
+        ctx.fillText("DAY", metaDivX - 170, HEADER_Y + 1);
+
+        // 3. Top Structural Hairline Rule
+        ctx.strokeStyle = C_SLATE_DIM;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(TRACK_L, TOP_RULE_Y);
+        ctx.lineTo(TRACK_R, TOP_RULE_Y);
+        ctx.stroke();
+
+        // Subtle vermilion accent tick on top rule directly above needle
+        ctx.strokeStyle = C_VERMILION;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(Math.max(TRACK_L, needleX - 18), TOP_RULE_Y);
+        ctx.lineTo(Math.min(TRACK_R, needleX + 18), TOP_RULE_Y);
+        ctx.stroke();
+
+        // 4. Main Horizontal Axis & Calibration Ticks
+        // Base axis line
+        ctx.strokeStyle = C_SLATE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(TRACK_L, AXIS_Y);
+        ctx.lineTo(TRACK_R, AXIS_Y);
+        ctx.stroke();
+
+        // Minor weekly ticks (4 subdivisions per month = 48 intervals)
+        for (let m = 0; m < 12; m++) {
+          const mx = TRACK_L + m * MONTH_W;
+          for (let sub = 1; sub < 4; sub++) {
+            const tx = mx + (sub / 4) * MONTH_W;
+            const frac = (m + sub / 4) / 12;
+            const isPassed = frac >= st.tailFrac && frac <= st.headFrac && st.phase !== "reset";
+            const isMid = sub === 2;
+            const hUp = isMid ? 18 : 10;
+            const hDown = isMid ? 10 : 6;
+
+            ctx.strokeStyle = isPassed ? C_SILVER : C_SLATE_DIM;
+            ctx.globalAlpha = isPassed ? (isMid ? 0.85 : 0.55) : (isMid ? 0.9 : 0.65);
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.moveTo(tx, AXIS_Y - hUp);
+            ctx.lineTo(tx, AXIS_Y + hDown);
+            ctx.stroke();
+          }
+        }
+        ctx.globalAlpha = 1;
+
+        // Major Month & Quarter Boundary Ticks (0 .. 12)
+        for (let i = 0; i <= 12; i++) {
+          const x = TRACK_L + i * MONTH_W;
+          const frac = i / 12;
+          const isQuarter = i % 3 === 0;
+          const isPassed =
+            st.phase === "reset"
+              ? frac >= st.tailFrac
+              : frac <= st.headFrac + 0.0001;
+
+          const topH = isQuarter ? 48 : 30;
+          const botH = isQuarter ? 26 : 16;
+
+          ctx.strokeStyle = isPassed ? C_PAPER : C_SLATE;
+          ctx.globalAlpha = isPassed ? (isQuarter ? 1.0 : 0.8) : (isQuarter ? 0.85 : 0.6);
+          ctx.lineWidth = isQuarter ? 2 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(x, AXIS_Y - topH);
+          ctx.lineTo(x, AXIS_Y + botH);
+          ctx.stroke();
+
+          // Small precision node on quarter boundaries
+          if (isQuarter) {
+            ctx.fillStyle = isPassed ? C_PAPER : C_SLATE;
+            ctx.fillRect(x - 3, AXIS_Y - topH - 6, 6, 6);
+          }
+        }
+        ctx.globalAlpha = 1;
+
+        // Completion pulse on right-end DEC boundary during hold
+        if (st.pulse > 0.001) {
+          ctx.strokeStyle = C_VERMILION;
+          ctx.globalAlpha = st.pulse * 0.9;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(TRACK_R, AXIS_Y - 58);
+          ctx.lineTo(TRACK_R, AXIS_Y + 34);
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+
+        // 5. Active Progress Track (Line Drawing + Continuity Reset Wipe)
+        const progStartX = TRACK_L + st.tailFrac * TRACK_W;
+        const progEndX = TRACK_L + st.headFrac * TRACK_W;
+
+        if (progEndX > progStartX + 0.5) {
+          // Recorded progress bar (Warm Off-White)
+          ctx.strokeStyle = C_PAPER;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(progStartX, AXIS_Y);
+          ctx.lineTo(progEndX, AXIS_Y);
+          ctx.stroke();
+
+          // Highlight current active month segment in International Vermilion
+          if (st.phase !== "reset") {
+            const curMonthStartX = TRACK_L + st.monthIdx * MONTH_W;
+            const segStart = Math.max(progStartX, curMonthStartX);
+            if (progEndX > segStart) {
+              ctx.strokeStyle = C_VERMILION;
+              ctx.lineWidth = 4;
+              ctx.beginPath();
+              ctx.moveTo(segStart, AXIS_Y);
+              ctx.lineTo(progEndX, AXIS_Y);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // 6. Scrubber Needle (International Vermilion)
+        const needleTop = AXIS_Y - 76;
+        const needleBot = AXIS_Y + 42;
+
+        ctx.strokeStyle = C_VERMILION;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(needleX, needleTop);
+        ctx.lineTo(needleX, needleBot);
+        ctx.stroke();
+
+        // Top precision inverted triangle pointer
+        ctx.fillStyle = C_VERMILION;
+        ctx.beginPath();
+        ctx.moveTo(needleX, needleTop + 12);
+        ctx.lineTo(needleX - 7, needleTop);
+        ctx.lineTo(needleX + 7, needleTop);
+        ctx.closePath();
+        ctx.fill();
+
+        // Center axis diamond intersection
+        ctx.fillStyle = C_PAPER;
+        ctx.beginPath();
+        ctx.moveTo(needleX, AXIS_Y - 6);
+        ctx.lineTo(needleX + 6, AXIS_Y);
+        ctx.lineTo(needleX, AXIS_Y + 6);
+        ctx.lineTo(needleX - 6, AXIS_Y);
+        ctx.closePath();
+        ctx.fill();
+
+        // Bottom precision square anchor
+        ctx.fillStyle = C_VERMILION;
+        ctx.fillRect(needleX - 3.5, needleBot - 3.5, 7, 7);
+
+        // 7. Bottom Month Labels (JAN - DEC) + Active Vermilion Underline
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const janSettle = st.phase === "reset" ? easeOutQuart(clamp01((st.resetFrac - 0.65) / 0.35)) : 0;
+
+        for (let m = 0; m < 12; m++) {
+          const cx = TRACK_L + (m + 0.5) * MONTH_W;
+          const isCurrent = st.phase !== "reset" && m === st.monthIdx;
+          const isPassed = st.phase !== "reset" && m < st.monthIdx;
+
+          let alpha = 0.85;
+          let color = C_SLATE;
+          let weight = 500;
+          let underlineAlpha = 0;
+
+          if (isCurrent) {
+            color = C_PAPER;
+            alpha = 1.0;
+            weight = 600;
+            underlineAlpha = 1.0;
+          } else if (isPassed) {
+            color = C_SILVER;
+            alpha = 0.92;
+            weight = 500;
+          } else if (st.phase === "reset") {
+            if (m === 0 && janSettle > 0) {
+              color = C_PAPER;
+              alpha = 0.85 + 0.15 * janSettle;
+              weight = janSettle > 0.5 ? 600 : 500;
+              underlineAlpha = janSettle;
+            } else {
+              const mCenterFrac = (m + 0.5) / 12;
+              const stillLit = mCenterFrac > st.tailFrac;
+              color = stillLit ? C_SILVER : C_SLATE;
+              alpha = stillLit ? 0.88 - st.resetFrac * 0.25 : 0.85;
+            }
+          }
+
+          ctx.fillStyle = color;
+          ctx.globalAlpha = alpha;
+          ctx.font = `${weight} 20px ${FONT_SANS}`;
+          ctx.fillText(MONTHS[m].short, cx, LABEL_Y);
+
+          // Crisp vermilion underline bar under active month
+          if (underlineAlpha > 0.001) {
+            const barW = 36;
+            ctx.fillStyle = C_VERMILION;
+            ctx.globalAlpha = underlineAlpha;
+            ctx.fillRect(cx - barW / 2, LABEL_Y + 16, barW, 2.5);
+          }
+        }
+        ctx.globalAlpha = 1;
+
+        // 8. Quarter Summary Brackets (Q1 .. Q4)
+        for (let q = 0; q < 4; q++) {
+          const qL = TRACK_L + q * 3 * MONTH_W + 6;
+          const qR = TRACK_L + (q + 1) * 3 * MONTH_W - 6;
+          const qMid = (qL + qR) / 2;
+          const isActiveQ =
+            (st.phase !== "reset" && st.quarter === q + 1) ||
+            (st.phase === "reset" && q === 0 && janSettle > 0.5);
+          const isPassedQ = st.phase !== "reset" && st.quarter > q + 1;
+
+          const qColor = isActiveQ ? C_PAPER : isPassedQ ? C_SILVER : C_SLATE;
+          ctx.strokeStyle = qColor;
+          ctx.globalAlpha = isActiveQ ? 0.9 : isPassedQ ? 0.65 : 0.55;
+          ctx.lineWidth = 1.5;
+
+          // Left & right bracket arms with center gap for Q label
+          const gap = 28;
+          ctx.beginPath();
+          ctx.moveTo(qL, BRACKET_Y);
+          ctx.lineTo(qL, BRACKET_Y + 11);
+          ctx.lineTo(qMid - gap, BRACKET_Y + 11);
+          ctx.moveTo(qMid + gap, BRACKET_Y + 11);
+          ctx.lineTo(qR, BRACKET_Y + 11);
+          ctx.lineTo(qR, BRACKET_Y);
+          ctx.stroke();
+
+          ctx.fillStyle = isActiveQ ? C_VERMILION : isPassedQ ? C_SILVER : C_SLATE;
+          ctx.globalAlpha = isActiveQ ? 1 : 0.85;
+          ctx.font = `500 16px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.fillText(`Q${q + 1}`, qMid, BRACKET_Y + 11);
+        }
+        ctx.globalAlpha = 1;
+
+        ctx.restore();
+      }
+
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+
+      // Default real-time playback loop
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      // Render t = 0 immediately, then re-render once web fonts settle
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

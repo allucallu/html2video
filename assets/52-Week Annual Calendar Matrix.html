@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>52-Week Annual Calendar Matrix</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Swiss Editorial Broadcast & Financial Data
+      const C_BG = "#000000";
+      const C_PAPER = "#F4F3EE";
+      const C_SILVER = "#9A9E9F";
+      const C_SLATE = "#4A525A";
+      const C_SLATE_DIM = "#2C3136";
+      const C_VERMILION = "#E63926";
+
+      const FONT_SANS = '"Inter", "Helvetica Neue", Helvetica, Arial, sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+      const COLS = 52;
+      const ROWS = 7;
+      const DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
+      const MONTH_WEEKS = [
+        { short: "JAN", col: 0 },
+        { short: "FEB", col: 4 },
+        { short: "MAR", col: 8 },
+        { short: "APR", col: 13 },
+        { short: "MAY", col: 17 },
+        { short: "JUN", col: 21 },
+        { short: "JUL", col: 26 },
+        { short: "AUG", col: 30 },
+        { short: "SEP", col: 35 },
+        { short: "OCT", col: 39 },
+        { short: "NOV", col: 43 },
+        { short: "DEC", col: 48 }
+      ];
+
+      // Timing (12.0s pure periodic modulo-52 seamless loop)
+      const LOOP_SEC = 12.0;
+
+      // Layout geometry (2K logical coordinates, strict broadcast safe margins >= 160px)
+      const SAFE_L = 160;
+      const SAFE_R = LOGICAL_W - 160; // 2400
+
+      const HEADER_Y = 368;
+      const TOP_RULE_Y = 414;
+
+      const GRID_L = 236;
+      const GRID_R = SAFE_R;
+      const GRID_W = GRID_R - GRID_L; // 2164
+      const COL_PITCH = GRID_W / COLS; // ~41.615
+      const CELL_W = 32;
+      const CELL_H = 38;
+      const ROW_PITCH = 48;
+
+      const MONTH_Y = 492;
+      const GRID_TOP = 548;
+      const GRID_H = (ROWS - 1) * ROW_PITCH + CELL_H; // 326
+      const GRID_BOT = GRID_TOP + GRID_H; // 874
+      const BRACKET_Y = 936;
+      const LEGEND_Y = 1028;
+
+      const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const easeOutQuart = (t) => 1 - Math.pow(1 - clamp01(t), 4);
+      const easeInOutQuart = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
+      };
+
+      // Deterministic PRNG / trigonometric tier map (zero Math.random)
+      const CELL_TIERS = [];
+      for (let c = 0; c < COLS; c++) {
+        const colArr = [];
+        for (let r = 0; r < ROWS; r++) {
+          const wave =
+            Math.sin(c * 0.47 + r * 1.13) * 0.5 +
+            Math.cos(c * 0.21 - r * 0.79) * 0.35 +
+            Math.sin((c + r * 3) * 0.83) * 0.15;
+          // Boost density slightly toward Q4 & weekdays for editorial realism
+          const bias = (c / COLS) * 0.22 + (r < 5 ? 0.12 : -0.15);
+          const v = wave + bias;
+          const tier = v > 0.42 ? 3 : v > -0.12 ? 2 : 1;
+          colArr.push(tier);
+        }
+        CELL_TIERS.push(colArr);
+      }
+
+      function drawTabularText(text, x, y, charStep, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * charStep;
+        else if (align === "center") startX = x - ((len - 1) * charStep) / 2;
+
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * charStep, y);
+        }
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const t = sec / LOOP_SEC; // [0, 1)
+
+        // Continuous modulo-52 scanner head position
+        const headCol = t * COLS; // [0, 52)
+        const activeCol = Math.floor(headCol) % COLS;
+        const activeWeekNum = activeCol + 1; // 1 .. 52
+        const activeQuarter = Math.min(4, Math.floor(activeCol / 13) + 1);
+        const dayOfYear = Math.min(365, activeCol * 7 + Math.floor((headCol - activeCol) * 7) + 1);
+
+        // Find active month label
+        let activeMonthIdx = 0;
+        for (let m = MONTH_WEEKS.length - 1; m >= 0; m--) {
+          if (activeCol >= MONTH_WEEKS[m].col) {
+            activeMonthIdx = m;
+            break;
+          }
+        }
+
+        // Smooth year-end pulse when scanner passes week 52 (col 51 -> 0 wrap)
+        const distToYearEnd = Math.min(
+          Math.abs(headCol - 51.5),
+          Math.abs(headCol - 51.5 + COLS),
+          Math.abs(headCol - 51.5 - COLS)
+        );
+        const yearEndPulse = distToYearEnd < 2.2 ? Math.cos((distToYearEnd / 2.2) * (Math.PI / 2)) : 0;
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 background
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Top Editorial Header Row
+        ctx.textBaseline = "middle";
+
+        // Vermilion 52W Badge (series motif)
+        const badgeW = 78;
+        const badgeH = 42;
+        const badgeX = SAFE_L;
+        const badgeY = HEADER_Y - badgeH / 2;
+
+        ctx.strokeStyle = C_VERMILION;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(badgeX + 1, badgeY + 1, badgeW - 2, badgeH - 2);
+        ctx.fillStyle = C_VERMILION;
+        ctx.fillRect(badgeX + 1, badgeY + 1, 8, badgeH - 2);
+
+        ctx.fillStyle = C_PAPER;
+        ctx.font = `600 20px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillText("52W", badgeX + badgeW / 2 + 4, HEADER_Y + 1);
+
+        // Vertical divider
+        const divX = badgeX + badgeW + 24;
+        ctx.strokeStyle = C_SLATE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(divX, HEADER_Y - 16);
+        ctx.lineTo(divX, HEADER_Y + 16);
+        ctx.stroke();
+
+        // Title
+        ctx.fillStyle = C_PAPER;
+        ctx.font = `600 30px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.fillText("ANNUAL CALENDAR MATRIX", divX + 24, HEADER_Y + 1);
+
+        // Right-aligned live tabular telemetry: DAY 001 / 365 | WK 01 / 52
+        const wkStr = String(activeWeekNum).padStart(2, "0");
+        const dayStr = String(dayOfYear).padStart(3, "0");
+
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `400 22px ${FONT_MONO}`;
+        drawTabularText("/ 52", SAFE_R - 8, HEADER_Y + 2, 13.8, "right");
+
+        ctx.fillStyle = yearEndPulse > 0.25 ? C_VERMILION : C_PAPER;
+        ctx.font = `600 26px ${FONT_MONO}`;
+        drawTabularText(wkStr, SAFE_R - 78, HEADER_Y + 1, 16.5, "right");
+
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `500 17px ${FONT_SANS}`;
+        ctx.textAlign = "right";
+        ctx.fillText("WK", SAFE_R - 118, HEADER_Y + 1);
+
+        const metaDivX = SAFE_R - 168;
+        ctx.strokeStyle = C_SLATE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(metaDivX, HEADER_Y - 14);
+        ctx.lineTo(metaDivX, HEADER_Y + 14);
+        ctx.stroke();
+
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `400 22px ${FONT_MONO}`;
+        drawTabularText("/ 365", metaDivX - 28, HEADER_Y + 2, 13.8, "right");
+
+        ctx.fillStyle = C_PAPER;
+        ctx.font = `600 26px ${FONT_MONO}`;
+        drawTabularText(dayStr, metaDivX - 112, HEADER_Y + 1, 16.5, "right");
+
+        ctx.fillStyle = C_SILVER;
+        ctx.font = `500 17px ${FONT_SANS}`;
+        ctx.textAlign = "right";
+        ctx.fillText("DAY", metaDivX - 168, HEADER_Y + 1);
+
+        // Top structural hairline
+        ctx.strokeStyle = C_SLATE_DIM;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(SAFE_L, TOP_RULE_Y);
+        ctx.lineTo(SAFE_R, TOP_RULE_Y);
+        ctx.stroke();
+
+        // Vermilion accent runner on top rule synced to scanner X
+        const scannerCenterX = GRID_L + (headCol + 0.5) * COL_PITCH;
+        const clampedRunnerX = Math.min(GRID_R - 18, Math.max(GRID_L + 18, scannerCenterX));
+        ctx.strokeStyle = C_VERMILION;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(clampedRunnerX - 18, TOP_RULE_Y);
+        ctx.lineTo(clampedRunnerX + 18, TOP_RULE_Y);
+        ctx.stroke();
+
+        // 3. Top Month Headers & Quarter Boundary Ticks
+        for (let m = 0; m < MONTH_WEEKS.length; m++) {
+          const mw = MONTH_WEEKS[m];
+          const mx = GRID_L + mw.col * COL_PITCH;
+          const isCurrentM = m === activeMonthIdx;
+
+          // Month start tick
+          ctx.strokeStyle = isCurrentM ? C_PAPER : C_SLATE;
+          ctx.globalAlpha = isCurrentM ? 0.95 : 0.65;
+          ctx.lineWidth = mw.col % 13 === 0 ? 1.75 : 1.25;
+          ctx.beginPath();
+          ctx.moveTo(mx, MONTH_Y + 18);
+          ctx.lineTo(mx, GRID_TOP - 14);
+          ctx.stroke();
+
+          // Precision square anchor at quarter starts (cols 0, 13, 26, 39)
+          if (mw.col % 13 === 0) {
+            ctx.fillStyle = isCurrentM ? C_PAPER : C_SLATE;
+            ctx.fillRect(mx - 3, MONTH_Y + 12, 6, 6);
+          }
+
+          ctx.fillStyle = isCurrentM ? C_PAPER : C_SLATE;
+          ctx.globalAlpha = isCurrentM ? 1.0 : 0.82;
+          ctx.font = `${isCurrentM ? 600 : 500} 18px ${FONT_SANS}`;
+          ctx.textAlign = "left";
+          ctx.fillText(mw.short, mx + 2, MONTH_Y - 2);
+
+          if (isCurrentM) {
+            ctx.fillStyle = C_VERMILION;
+            ctx.globalAlpha = 1;
+            ctx.fillRect(mx + 2, MONTH_Y + 12, 28, 2.5);
+          }
+        }
+        ctx.globalAlpha = 1;
+
+        // Right-end year-end square anchor (col 52)
+        const endTickX = GRID_L + COLS * COL_PITCH - (COL_PITCH - CELL_W);
+        ctx.strokeStyle = yearEndPulse > 0.1 ? C_VERMILION : C_SLATE;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.moveTo(endTickX, MONTH_Y + 18);
+        ctx.lineTo(endTickX, GRID_TOP - 14);
+        ctx.stroke();
+        ctx.fillStyle = yearEndPulse > 0.1 ? C_VERMILION : C_SLATE;
+        ctx.fillRect(endTickX - 3, MONTH_Y + 12, 6, 6);
+
+        // 4. Left Day-of-Week Labels (MON - SUN)
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (let r = 0; r < ROWS; r++) {
+          const cy = GRID_TOP + r * ROW_PITCH + CELL_H / 2;
+          const isKeyDay = r === 0 || r === 2 || r === 4;
+          ctx.fillStyle = isKeyDay ? C_SILVER : C_SLATE;
+          ctx.globalAlpha = isKeyDay ? 0.88 : 0.72;
+          ctx.font = `500 15px ${FONT_MONO}`;
+          ctx.fillText(DAYS[r], GRID_L - 22, cy + 1);
+        }
+        ctx.globalAlpha = 1;
+
+        // 5. 52 x 7 Matrix Cells (Pure Periodic Modulo-52 Wave)
+        for (let c = 0; c < COLS; c++) {
+          const cx = GRID_L + c * COL_PITCH;
+          const isYearEndCol = c === COLS - 1;
+
+          for (let r = 0; r < ROWS; r++) {
+            const cy = GRID_TOP + r * ROW_PITCH;
+            const tier = CELL_TIERS[c][r];
+
+            // Circular distance behind active scanner (diagonal micro-stagger by row)
+            const cellPhase = c + r * 0.18;
+            const dist = (((headCol - cellPhase) % COLS) + COLS) % COLS;
+
+            // Wave envelope: crisp rise (0..1.4), sustained lit (1.4..33), smooth trailing reset (33..43), empty (43..52)
+            let lit = 0;
+            if (dist < 1.4) {
+              lit = easeOutQuart(dist / 1.4);
+            } else if (dist < 33.0) {
+              lit = 1;
+            } else if (dist < 43.0) {
+              lit = 1 - easeInOutQuart((dist - 33.0) / 10.0);
+            } else {
+              lit = 0;
+            }
+
+            // Leading-edge vermilion flash right as scanner crosses the cell
+            const flash = dist < 1.35 ? 1 - dist / 1.35 : 0;
+
+            // Base unlit hairline frame
+            ctx.strokeStyle = C_SLATE_DIM;
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(cx + 0.5, cy + 0.5, CELL_W - 1, CELL_H - 1);
+
+            if (lit > 0.01) {
+              let fillCol = C_SLATE;
+              let baseAlpha = 0.42;
+              if (tier === 2) {
+                fillCol = C_SILVER;
+                baseAlpha = 0.58;
+              } else if (tier === 3) {
+                fillCol = C_PAPER;
+                baseAlpha = 0.88;
+              }
+
+              // Fill cell with deterministic tier intensity
+              ctx.fillStyle = fillCol;
+              ctx.globalAlpha = lit * baseAlpha;
+              ctx.fillRect(cx + 1, cy + 1, CELL_W - 2, CELL_H - 2);
+
+              // Crisp top datum edge on Tier 3 cells
+              if (tier === 3) {
+                ctx.fillStyle = C_PAPER;
+                ctx.globalAlpha = lit * 0.95;
+                ctx.fillRect(cx + 1, cy + 1, CELL_W - 2, 2.5);
+              }
+            }
+
+            // Leading-edge or Year-End Vermilion accent overlay
+            const redIntensity = Math.max(flash * 0.85, isYearEndCol ? yearEndPulse * 0.7 : 0);
+            if (redIntensity > 0.02) {
+              ctx.fillStyle = C_VERMILION;
+              ctx.globalAlpha = redIntensity * 0.72;
+              ctx.fillRect(cx + 1, cy + 1, CELL_W - 2, CELL_H - 2);
+
+              ctx.strokeStyle = C_VERMILION;
+              ctx.globalAlpha = redIntensity;
+              ctx.lineWidth = 1.75;
+              ctx.strokeRect(cx + 0.5, cy + 0.5, CELL_W - 1, CELL_H - 1);
+            }
+            ctx.globalAlpha = 1;
+          }
+        }
+
+        // 6. Active Week Column Scanner Frame (International Vermilion)
+        const activeX = GRID_L + activeCol * COL_PITCH;
+        const padX = 4;
+        const padY = 10;
+
+        ctx.strokeStyle = C_VERMILION;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(activeX - padX, GRID_TOP - padY, CELL_W + padX * 2, GRID_H + padY * 2);
+
+        // Top inverted triangle pointer above active column
+        const triX = activeX + CELL_W / 2;
+        const triY = GRID_TOP - padY - 2;
+        ctx.fillStyle = C_VERMILION;
+        ctx.beginPath();
+        ctx.moveTo(triX, triY);
+        ctx.lineTo(triX - 6, triY - 10);
+        ctx.lineTo(triX + 6, triY - 10);
+        ctx.closePath();
+        ctx.fill();
+
+        // 7. Bottom Quarter Summary Brackets (Q1 .. Q4 — series motif)
+        for (let q = 0; q < 4; q++) {
+          const qL = GRID_L + q * 13 * COL_PITCH + 2;
+          const qR = GRID_L + (q + 1) * 13 * COL_PITCH - (COL_PITCH - CELL_W) - 2;
+          const qMid = (qL + qR) / 2;
+          const isActiveQ = activeQuarter === q + 1;
+
+          ctx.strokeStyle = isActiveQ ? C_PAPER : C_SLATE;
+          ctx.globalAlpha = isActiveQ ? 0.9 : 0.55;
+          ctx.lineWidth = 1.5;
+
+          const gap = 28;
+          ctx.beginPath();
+          ctx.moveTo(qL, BRACKET_Y);
+          ctx.lineTo(qL, BRACKET_Y + 11);
+          ctx.lineTo(qMid - gap, BRACKET_Y + 11);
+          ctx.moveTo(qMid + gap, BRACKET_Y + 11);
+          ctx.lineTo(qR, BRACKET_Y + 11);
+          ctx.lineTo(qR, BRACKET_Y);
+          ctx.stroke();
+
+          ctx.fillStyle = isActiveQ ? C_VERMILION : C_SLATE;
+          ctx.globalAlpha = isActiveQ ? 1 : 0.85;
+          ctx.font = `500 16px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.fillText(`Q${q + 1}`, qMid, BRACKET_Y + 11);
+        }
+        ctx.globalAlpha = 1;
+
+        // 8. Quiet Editorial Scale Key (Bottom Right)
+        const keyItems = [
+          { col: C_SLATE, alpha: 0.45 },
+          { col: C_SILVER, alpha: 0.60 },
+          { col: C_PAPER, alpha: 0.90 }
+        ];
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.font = `500 14px ${FONT_MONO}`;
+        ctx.fillText("DENSITY", SAFE_R - 108, LEGEND_Y);
+
+        for (let k = 0; k < keyItems.length; k++) {
+          const kx = SAFE_R - 90 + k * 24;
+          ctx.strokeStyle = C_SLATE_DIM;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(kx, LEGEND_Y - 7, 14, 14);
+          ctx.fillStyle = keyItems[k].col;
+          ctx.globalAlpha = keyItems[k].alpha;
+          ctx.fillRect(kx + 1, LEGEND_Y - 6, 12, 12);
+          ctx.globalAlpha = 1;
+        }
+
+        // Vermilion active swatch
+        const vx = SAFE_R - 14;
+        ctx.fillStyle = C_VERMILION;
+        ctx.fillRect(vx, LEGEND_Y - 7, 14, 14);
+
+        ctx.restore();
+      }
+
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

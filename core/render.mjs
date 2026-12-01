@@ -134,6 +134,7 @@ await page.waitForFunction(() => {
     window.__assetReady === true ||
     typeof window.renderFrame === 'function' ||
     typeof window.renderAtTime === 'function' ||
+    typeof window.renderAt === 'function' ||
     typeof window.render === 'function' ||
     (window.asset && typeof window.asset.render === 'function') ||
     document.getAnimations().length > 0 ||
@@ -197,7 +198,7 @@ await page.evaluate(({ p, w, h, isCanvas, defDur, fps }) => {
       typeof window.renderAtTime === 'function' ? window.renderAtTime : null;
     const origAssetRender = (window.asset && typeof window.asset.render === 'function') ? window.asset.render : null;
 
-    const dur = window.DURATION_SEC || window.DURATION || window.LOOP_DURATION || defDur;
+    const dur = window.DURATION_SEC || window.DURATION || window.LOOP_DURATION || window.LOOP_SEC || defDur;
 
     window.asset = {
       canvas: c,
@@ -206,6 +207,8 @@ await page.evaluate(({ p, w, h, isCanvas, defDur, fps }) => {
           renderFrameFn(f, totalF);
         } else if (typeof window.renderAtTime === 'function') {
           window.renderAtTime(t);
+        } else if (typeof window.renderAt === 'function') {
+          window.renderAt(t);
         } else if (renderFn) {
           const progress = (t % dur) / dur;
           renderFn(progress);
@@ -270,7 +273,7 @@ await page.evaluate(({ p, w, h, isCanvas, defDur, fps }) => {
   window.__assetReady = true;
 }, { p: params, w: W, h: H, isCanvas: hasCanvas, defDur: detectedDuration, fps: FPS });
 
-const durationS = Number(pick('duration', await page.evaluate(() => window.asset?.params?.duration ?? window.asset?.meta?.duration ?? window.DURATION_SEC ?? window.DURATION ?? window.LOOP_DURATION ?? 6)));
+const durationS = Number(pick('duration', await page.evaluate(() => window.asset?.params?.duration ?? window.asset?.meta?.duration ?? window.DURATION_SEC ?? window.DURATION ?? window.LOOP_DURATION ?? window.LOOP_SEC ?? 6)));
 
 // ---------- validasi kepatuhan microstock ----------
 if (W % 2 !== 0 || H % 2 !== 0) {

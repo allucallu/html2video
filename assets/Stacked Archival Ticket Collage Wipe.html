@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stacked Archival Ticket Collage Wipe</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=IBM+Plex+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Neo-Brutalist Archival Card & Editorial Print
+      const C_CHROMA = "#00FF00";
+      const C_CREAM = "#F5F0E6";
+      const C_INK = "#141413";
+      const C_COBALT = "#1E4DD8";
+      const C_OCHRE = "#D9A404";
+
+      const FONT_DISPLAY = '"Archivo Black", "Arial Black", Impact, sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+
+      // Timing (8.0s seamless loop; 100% full-screen cover hold 3.55s -> 4.45s, exact cut point at t = 4.0s)
+      const LOOP_SEC = 8.0;
+      const STROKE = 6;
+
+      // 8 Overlapping Full-Coverage Archival Tickets (100% seal over 2560x1440 with zero green leaks!)
+      const TICKETS = [
+        {
+          w: 1620, h: 920, tx: 640, ty: 350, rot: -0.042,
+          ox: -1200, oy: 350, bg: C_CREAM, fg: C_INK, accent: C_COBALT,
+          code: "ARCHIVE // 01—03", title: "Q1 · JAN—MAR", sub: "DAYS 001—090"
+        },
+        {
+          w: 1620, h: 920, tx: 1920, ty: 1090, rot: 0.038,
+          ox: 3760, oy: 1090, bg: C_COBALT, fg: C_CREAM, accent: C_OCHRE,
+          code: "ARCHIVE // 10—12", title: "Q4 · OCT—DEC", sub: "DAYS 274—365"
+        },
+        {
+          w: 1600, h: 900, tx: 1920, ty: 350, rot: 0.046,
+          ox: 1920, oy: -820, bg: C_OCHRE, fg: C_INK, accent: C_INK,
+          code: "ARCHIVE // 04—06", title: "Q2 · APR—JUN", sub: "DAYS 091—181"
+        },
+        {
+          w: 1600, h: 900, tx: 640, ty: 1090, rot: -0.044,
+          ox: 640, oy: 2260, bg: C_CREAM, fg: C_INK, accent: C_OCHRE,
+          code: "ARCHIVE // 07—09", title: "Q3 · JUL—SEP", sub: "DAYS 182—273"
+        },
+        {
+          w: 1220, h: 800, tx: 520, ty: 720, rot: -0.058,
+          ox: -1020, oy: 720, bg: C_COBALT, fg: C_CREAM, accent: C_OCHRE,
+          code: "CHRONOLOGY // 12M", title: "12 MONTHS", sub: "ANNUAL RECORD"
+        },
+        {
+          w: 1220, h: 800, tx: 2040, ty: 720, rot: 0.052,
+          ox: 3580, oy: 720, bg: C_CREAM, fg: C_INK, accent: C_COBALT,
+          code: "MATRIX // 52W", title: "52 WEEKS", sub: "365 DAYS LOGGED"
+        },
+        {
+          w: 1320, h: 660, tx: 1280, ty: 240, rot: -0.024,
+          ox: 1280, oy: -680, bg: C_CREAM, fg: C_INK, accent: C_COBALT,
+          code: "EDITION // FULL YEAR", title: "ANNUAL ARCHIVE", sub: "YEAR IN REVIEW"
+        },
+        {
+          w: 1320, h: 660, tx: 1280, ty: 1200, rot: 0.028,
+          ox: 1280, oy: 2140, bg: C_OCHRE, fg: C_INK, accent: C_INK,
+          code: "COMPLETE // 100%", title: "365 DAYS", sub: "Q1 · Q2 · Q3 · Q4"
+        }
+      ];
+
+      const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const easeOutQuart = (t) => 1 - Math.pow(1 - clamp01(t), 4);
+      const easeInCubic = (t) => {
+        const x = clamp01(t);
+        return x * x * x;
+      };
+      const easeOutBack = (t) => {
+        const x = clamp01(t);
+        const c1 = 1.70158;
+        const c3 = c1 + 1;
+        return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+      };
+
+      function drawArchivalTicket(tk, cx, cy, rot) {
+        const hw = tk.w / 2;
+        const hh = tk.h / 2;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rot);
+
+        // Hard offset shadow (100% opaque Ink Black, zero blur)
+        ctx.fillStyle = C_INK;
+        ctx.fillRect(-hw + 18, -hh + 18, tk.w, tk.h);
+
+        // Main card body
+        ctx.fillStyle = tk.bg;
+        ctx.fillRect(-hw, -hh, tk.w, tk.h);
+
+        // Top metadata bar inside ticket
+        const barH = 84;
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(-hw, -hh + barH);
+        ctx.lineTo(hw, -hh + barH);
+        ctx.stroke();
+
+        // Left accent stub strip
+        ctx.fillStyle = tk.accent;
+        ctx.fillRect(-hw, -hh, 36, tk.h);
+        ctx.beginPath();
+        ctx.moveTo(-hw + 36, -hh);
+        ctx.lineTo(-hw + 36, hh);
+        ctx.stroke();
+
+        // Metadata text
+        ctx.fillStyle = tk.fg;
+        ctx.font = `700 24px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tk.code, -hw + 68, -hh + barH / 2 + 1);
+
+        ctx.textAlign = "right";
+        ctx.fillText(tk.sub, hw - 42, -hh + barH / 2 + 1);
+
+        // Perforated vertical tear stub line on right side
+        const stubX = hw - 170;
+        ctx.save();
+        ctx.setLineDash([12, 12]);
+        ctx.strokeStyle = tk.fg;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(stubX, -hh + barH + 16);
+        ctx.lineTo(stubX, hh - 16);
+        ctx.stroke();
+        ctx.restore();
+
+        // Monumental Ticket Headline
+        ctx.fillStyle = tk.fg;
+        ctx.font = `400 104px ${FONT_DISPLAY}`;
+        ctx.textAlign = "left";
+        ctx.fillText(tk.title, -hw + 68, 36);
+
+        // Outer Neo-Brutalist thick border
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = STROKE;
+        ctx.strokeRect(-hw + STROKE / 2, -hh + STROKE / 2, tk.w - STROKE, tk.h - STROKE);
+
+        ctx.restore();
+      }
+
+      function drawHeroCenterTicket(cx, cy, rot, stampProg) {
+        const w = 1220;
+        const h = 480;
+        const hw = w / 2;
+        const hh = h / 2;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rot);
+
+        // Bold hard offset shadow
+        ctx.fillStyle = C_INK;
+        ctx.fillRect(-hw + 22, -hh + 22, w, h);
+
+        // Warm Cream Hero Card
+        ctx.fillStyle = C_CREAM;
+        ctx.fillRect(-hw, -hh, w, h);
+
+        // Subtle archival ruled background lines
+        ctx.strokeStyle = "rgba(20, 20, 19, 0.08)";
+        ctx.lineWidth = 1.5;
+        for (let y = -hh + 108; y < hh - 92; y += 34) {
+          ctx.beginPath();
+          ctx.moveTo(-hw + 190, y);
+          ctx.lineTo(hw - 32, y);
+          ctx.stroke();
+        }
+
+        // Left Cobalt Ink Ticket Stub
+        const stubW = 168;
+        ctx.fillStyle = C_COBALT;
+        ctx.fillRect(-hw, -hh, stubW, h);
+
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(-hw + stubW, -hh);
+        ctx.lineTo(-hw + stubW, hh);
+        ctx.stroke();
+
+        // Vertical rotated label inside Cobalt stub
+        ctx.save();
+        ctx.translate(-hw + stubW / 2, 0);
+        ctx.rotate(-Math.PI / 2);
+        ctx.fillStyle = C_CREAM;
+        ctx.font = `700 28px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("ARCHIVE // 01—12", 0, 2);
+        ctx.restore();
+
+        // Top Header Band
+        const topH = 82;
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(-hw + stubW, -hh + topH);
+        ctx.lineTo(hw, -hh + topH);
+        ctx.stroke();
+
+        ctx.fillStyle = C_INK;
+        ctx.font = `700 22px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText("ANNUAL TIMELINE  ·  CHAPTER TRANSITION", -hw + stubW + 36, -hh + topH / 2 + 1);
+
+        ctx.textAlign = "right";
+        ctx.fillText("365D", hw - 36, -hh + topH / 2 + 1);
+
+        // Hero Headline "NEW CYCLE" with Cobalt Ink Risograph Hard Offset
+        const textX = -hw + stubW + 38;
+        const textY = 26;
+        ctx.font = `400 124px ${FONT_DISPLAY}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+
+        ctx.fillStyle = C_COBALT;
+        ctx.fillText("NEW CYCLE", textX + 8, textY + 8);
+        ctx.fillStyle = C_INK;
+        ctx.fillText("NEW CYCLE", textX, textY);
+
+        // Bottom 12-Box Progress Bar inside Hero Card
+        const footY = hh - 88;
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(-hw + stubW, footY);
+        ctx.lineTo(hw, footY);
+        ctx.stroke();
+
+        const bW = 28;
+        const bH = 28;
+        const bGap = 10;
+        const sx = textX;
+        const sy = footY + 44 - bH / 2;
+
+        for (let i = 0; i < 12; i++) {
+          const bx = sx + i * (bW + bGap);
+          ctx.fillStyle = i < 9 ? C_INK : C_COBALT;
+          ctx.fillRect(bx, sy, bW, bH);
+          ctx.strokeStyle = C_INK;
+          ctx.lineWidth = 3;
+          ctx.strokeRect(bx, sy, bW, bH);
+        }
+
+        // Tactile Acid Ochre Stamp "NEXT CHAPTER" (100% opaque pop-in)
+        if (stampProg > 0.001) {
+          const s = 1.4 - 0.4 * easeOutBack(stampProg);
+          ctx.save();
+          ctx.translate(hw - 196, footY + 44);
+          ctx.rotate(-0.09);
+          ctx.scale(s, s);
+
+          const sw = 278;
+          const sh = 64;
+
+          ctx.fillStyle = C_INK;
+          ctx.fillRect(-sw / 2 + 6, -sh / 2 + 6, sw, sh);
+          ctx.fillStyle = C_OCHRE;
+          ctx.fillRect(-sw / 2, -sh / 2, sw, sh);
+
+          ctx.strokeStyle = C_INK;
+          ctx.lineWidth = 4;
+          ctx.strokeRect(-sw / 2, -sh / 2, sw, sh);
+          ctx.lineWidth = 2;
+          ctx.strokeRect(-sw / 2 + 6, -sh / 2 + 6, sw - 12, sh - 12);
+
+          ctx.fillStyle = C_INK;
+          ctx.font = `700 24px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("NEXT CHAPTER", 0, 2);
+          ctx.restore();
+        }
+
+        // Outer Frame
+        ctx.strokeStyle = C_INK;
+        ctx.lineWidth = STROKE;
+        ctx.strokeRect(-hw + STROKE / 2, -hh + STROKE / 2, w - STROKE, h - STROKE);
+
+        ctx.restore();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #00FF00 Chroma Key Background
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Render 8 Full-Coverage Collage Tickets (Staggered Enter 0.25s..2.90s, Reverse Staggered Exit 4.95s..7.55s)
+        for (let i = 0; i < TICKETS.length; i++) {
+          const tk = TICKETS[i];
+          const enterStart = 0.25 + i * 0.24;
+          const enterDur = 0.65;
+          const exitStart = 4.95 + (TICKETS.length - 1 - i) * 0.20;
+          const exitDur = 0.60;
+
+          if (sec < enterStart || sec > exitStart + exitDur) continue;
+
+          let cx = tk.tx;
+          let cy = tk.ty;
+          let rot = tk.rot;
+
+          if (sec < enterStart + enterDur) {
+            const p = easeOutQuart((sec - enterStart) / enterDur);
+            cx = tk.ox + (tk.tx - tk.ox) * p;
+            cy = tk.oy + (tk.ty - tk.oy) * p;
+            rot = tk.rot * (0.4 + 0.6 * p);
+          } else if (sec > exitStart) {
+            const p = easeInCubic((sec - exitStart) / exitDur);
+            cx = tk.tx + (tk.ox - tk.tx) * p;
+            cy = tk.ty + (tk.oy - tk.ty) * p;
+            rot = tk.rot * (1 + 0.8 * p);
+          }
+
+          drawArchivalTicket(tk, cx, cy, rot);
+        }
+
+        // 3. Hero Center Ticket (Slams in 2.65s..3.35s, Holds through t=4.0s cut point, Exits upward 4.45s..5.05s)
+        const heroEnterStart = 2.65;
+        const heroEnterDur = 0.70;
+        const heroExitStart = 4.45;
+        const heroExitDur = 0.60;
+
+        if (sec >= heroEnterStart && sec <= heroExitStart + heroExitDur) {
+          let hcy = LOGICAL_H / 2;
+          let hrot = -0.026;
+
+          if (sec < heroEnterStart + heroEnterDur) {
+            const p = easeOutQuart((sec - heroEnterStart) / heroEnterDur);
+            hcy = 1960 + (LOGICAL_H / 2 - 1960) * p;
+            hrot = -0.026 * p;
+          } else if (sec > heroExitStart) {
+            const p = easeInCubic((sec - heroExitStart) / heroExitDur);
+            hcy = LOGICAL_H / 2 + (-560 - LOGICAL_H / 2) * p;
+            hrot = -0.026 - 0.06 * p;
+          }
+
+          const stampProg = sec < 3.20 ? 0 : clamp01((sec - 3.20) / 0.30);
+          drawHeroCenterTicket(LOGICAL_W / 2, hcy, hrot, stampProg);
+        }
+
+        ctx.restore();
+      }
+
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

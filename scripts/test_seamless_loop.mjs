@@ -22,21 +22,37 @@ for (const f of files) {
   await page.waitForTimeout(100);
 
   const evalResult = await page.evaluate(() => {
-    const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION;
+    const dur = window.LOOP_DURATION || window.DURATION_SEC || window.DURATION || window.LOOP_SEC || (() => {
+      const scriptText = document.querySelector('script')?.textContent || '';
+      const m = scriptText.match(/(?:LOOP_SEC|LOOP_DURATION|DURATION_SEC|duration)\s*[:=]\s*([0-9.]+)/i);
+      return m ? Number(m[1]) : 12;
+    })();
     const hasRenderFrame = typeof window.renderFrame === 'function';
+    const hasRenderAt = typeof window.renderAt === 'function';
+    const hasRenderAtTime = typeof window.renderAtTime === 'function';
     
     const canvas = document.querySelector('canvas');
     const w = canvas ? canvas.width : 0;
     const h = canvas ? canvas.height : 0;
 
     let diff = -1;
-    if (dur && hasRenderFrame) {
-      // Frame at t = 0 (frameIndex = 0)
-      window.renderFrame(0, 600);
+    if (dur && (hasRenderFrame || hasRenderAt || hasRenderAtTime)) {
+      if (hasRenderFrame) {
+        window.renderFrame(0, 600);
+      } else if (hasRenderAt) {
+        window.renderAt(0);
+      } else if (hasRenderAtTime) {
+        window.renderAtTime(0);
+      }
       const data0 = canvas.toDataURL('image/png');
 
-      // Frame at t = dur (frameIndex = totalFrames)
-      window.renderFrame(600, 600);
+      if (hasRenderFrame) {
+        window.renderFrame(600, 600);
+      } else if (hasRenderAt) {
+        window.renderAt(dur);
+      } else if (hasRenderAtTime) {
+        window.renderAtTime(dur);
+      }
       const dataDur = canvas.toDataURL('image/png');
 
       diff = (data0 === dataDur) ? 0 : 1;
