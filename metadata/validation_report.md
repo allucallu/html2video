@@ -1,6 +1,6 @@
 # Microstock Metadata Compliance & Validation Report
 
-- **Date Generated**: 2026-12-02T14:33:43.056Z
+- **Date Generated**: 2026-12-02T15:34:40.273Z
 - **Target Platforms**: Adobe Stock & Shutterstock
 
 ## 1. Adobe Stock Metadata Validation
@@ -45,25 +45,25 @@
 | 4 | `Multi-Stage AI Agent Pipeline Schematic.mp4` | ✅ PASSED (145 chars, 49 kw) | Categories: Technology,Business/Finance |
 | 5 | `Radial Context Window & Benchmark Calibration Dial.mp4` | ✅ PASSED (146 chars, 49 kw) | Categories: Technology,Science |
 | 6 | `Standalone Token Velocity Counter Widget.mp4` | ✅ PASSED (148 chars, 49 kw) | Categories: Technology,Signs/Symbols |
-| 7 | `Isolated Neural Inference Waveform Strip.mp4` | ✅ PASSED (140 chars, 49 kw) | Categories: Technology,Abstract |
-| 8 | `Single Precision Reasoning & Processing Ring.mp4` | ✅ PASSED (143 chars, 49 kw) | Categories: Technology,Abstract |
-| 9 | `Standalone 8x8 Attention Matrix Heatmap Block.mp4` | ✅ PASSED (142 chars, 49 kw) | Categories: Technology,Abstract |
+| 7 | `Isolated Neural Inference Waveform Strip.mp4` | ✅ PASSED (140 chars, 49 kw) | Categories: Technology,Science |
+| 8 | `Single Precision Reasoning & Processing Ring.mp4` | ✅ PASSED (143 chars, 49 kw) | Categories: Technology,Science |
+| 9 | `Standalone 8x8 Attention Matrix Heatmap Block.mp4` | ✅ PASSED (142 chars, 49 kw) | Categories: Technology,Science |
 | 10 | `Single Optical Callout Pin & Latency Pointer.mp4` | ✅ PASSED (133 chars, 49 kw) | Categories: Technology,Signs/Symbols |
-| 11 | `Magnetic Timeline Trim & Playhead Snap.mp4` | ✅ PASSED (139 chars, 49 kw) | Categories: Technology,Arts |
+| 11 | `Magnetic Timeline Trim & Playhead Snap.mp4` | ✅ PASSED (139 chars, 49 kw) | Categories: Technology,The Arts |
 | 12 | `Tactile Rotary Detent & Parameter Dial.mp4` | ✅ PASSED (130 chars, 49 kw) | Categories: Technology,Objects |
-| 13 | `Keyframe Bezier Curve & Easing Handle.mp4` | ✅ PASSED (141 chars, 49 kw) | Categories: Technology,Arts |
-| 14 | `Studio Channel Strip Fader Mute & Solo.mp4` | ✅ PASSED (135 chars, 49 kw) | Categories: Technology,Arts |
-| 15 | `Transport Control Bar & Recording Pulse.mp4` | ✅ PASSED (142 chars, 49 kw) | Categories: Technology,Arts |
-| 16 | `Color Grading Wheel & Exposure Slider.mp4` | ✅ PASSED (136 chars, 49 kw) | Categories: Technology,Arts |
-| 17 | `Layer Stack Drag to Reorder & Visibility Toggle.mp4` | ✅ PASSED (139 chars, 49 kw) | Categories: Technology,Arts |
+| 13 | `Keyframe Bezier Curve & Easing Handle.mp4` | ✅ PASSED (141 chars, 49 kw) | Categories: Technology,The Arts |
+| 14 | `Studio Channel Strip Fader Mute & Solo.mp4` | ✅ PASSED (135 chars, 49 kw) | Categories: Technology,The Arts |
+| 15 | `Transport Control Bar & Recording Pulse.mp4` | ✅ PASSED (142 chars, 49 kw) | Categories: Technology,The Arts |
+| 16 | `Color Grading Wheel & Exposure Slider.mp4` | ✅ PASSED (136 chars, 49 kw) | Categories: Technology,The Arts |
+| 17 | `Layer Stack Drag to Reorder & Visibility Toggle.mp4` | ✅ PASSED (139 chars, 49 kw) | Categories: Technology,The Arts |
 | 18 | `Render & Export Queue Progress Pill.mp4` | ✅ PASSED (136 chars, 49 kw) | Categories: Technology,Signs/Symbols |
-| 19 | `Parametric EQ Band & Frequency Sculptor.mp4` | ✅ PASSED (137 chars, 49 kw) | Categories: Technology,Arts |
+| 19 | `Parametric EQ Band & Frequency Sculptor.mp4` | ✅ PASSED (137 chars, 49 kw) | Categories: Technology,The Arts |
 | 20 | `Camera Focus Peaking & Exposure Dial Bar.mp4` | ✅ PASSED (137 chars, 49 kw) | Categories: Technology,Objects |
-| 21 | `Before-After Split-Screen Comparison Slider.mp4` | ✅ PASSED (128 chars, 49 kw) | Categories: Technology,Arts |
-| 22 | `Aspect Ratio & Framing Crop Selector.mp4` | ✅ PASSED (138 chars, 49 kw) | Categories: Technology,Arts |
-| 23 | `Speed Ramp & Time-Remap Curve Module.mp4` | ✅ PASSED (146 chars, 49 kw) | Categories: Technology,Arts |
-| 24 | `Audio Compressor & Gain Reduction Meter.mp4` | ✅ PASSED (134 chars, 49 kw) | Categories: Technology,Arts |
-| 25 | `Beat Grid & BPM Tap-Tempo Metronome.mp4` | ✅ PASSED (134 chars, 49 kw) | Categories: Technology,Arts |
+| 21 | `Before-After Split-Screen Comparison Slider.mp4` | ✅ PASSED (128 chars, 49 kw) | Categories: Technology,The Arts |
+| 22 | `Aspect Ratio & Framing Crop Selector.mp4` | ✅ PASSED (138 chars, 49 kw) | Categories: Technology,The Arts |
+| 23 | `Speed Ramp & Time-Remap Curve Module.mp4` | ✅ PASSED (146 chars, 49 kw) | Categories: Technology,The Arts |
+| 24 | `Audio Compressor & Gain Reduction Meter.mp4` | ✅ PASSED (134 chars, 49 kw) | Categories: Technology,The Arts |
+| 25 | `Beat Grid & BPM Tap-Tempo Metronome.mp4` | ✅ PASSED (134 chars, 49 kw) | Categories: Technology,The Arts |
 
 ## 3. Summary & Compliance Status
 
