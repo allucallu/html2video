@@ -7,12 +7,12 @@ const reportPath = path.resolve('metadata/validation_report.md');
 
 const FORBIDDEN_WORDS = ['alpha', 'transparent', 'green screen', 'greenscreen', 'chromakey', 'chroma key', 'apple', 'google', 'android', 'iphone', 'windows', 'samsung'];
 const BG_COLOR_WORDS = ['black background', 'white background', 'cream background', 'dark background', 'green background', 'dark mode', 'monochrome'];
-// Official Shutterstock VIDEO categories (differs from Photo/Vector: uses "The Arts" instead of "Arts", and excludes "Abstract")
+// Official Shutterstock VIDEO CSV categories (uses singular "Art" instead of "Arts"/"The Arts", and excludes photo-only categories like "Abstract")
 const SHUTTERSTOCK_CATEGORIES = [
-  'Animals/Wildlife', 'Backgrounds/Textures', 'Buildings/Landmarks', 'Business/Finance',
-  'Education', 'Food and Drink', 'Healthcare/Medical', 'Holidays', 'Industrial',
+  'Animals/Wildlife', 'Art', 'Backgrounds/Textures', 'Buildings/Landmarks', 'Business/Finance',
+  'Education', 'Food and drink', 'Health care', 'Holidays', 'Industrial',
   'Nature', 'Objects', 'People', 'Religion', 'Science', 'Signs/Symbols',
-  'Sports/Recreation', 'Technology', 'The Arts', 'Transportation'
+  'Sports/Recreation', 'Technology', 'Transportation'
 ];
 
 function parseCsvRow(line) {

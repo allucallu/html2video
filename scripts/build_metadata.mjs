@@ -197,7 +197,7 @@ const metadataList = [
     filename: 'Magnetic Timeline Trim & Playhead Snap.mp4',
     adobeTitle: 'Video Editing Magnetic Timeline Trim and Playhead Snap UI Graphic',
     shutterstockDesc: 'Tactile video editing timeline interface motion graphic showing playhead scrubbing, magnetic snap locking, clip trimming, and ripple close.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'video editing', 'timeline trim', 'playhead snap', 'editing timeline', 'post production',
       'video editor ui', 'clip trimming', 'magnetic snap', 'ripple edit', 'timecode bar',
@@ -233,7 +233,7 @@ const metadataList = [
     filename: 'Keyframe Bezier Curve & Easing Handle.mp4',
     adobeTitle: 'Animation Keyframe Bezier Curve Graph Editor and Easing Handle UI',
     shutterstockDesc: 'Clean motion design graph editor interface animating cubic bezier easing curves, tangent handles, diamond keyframes, and live motion preview.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'bezier curve', 'keyframe animation', 'graph editor', 'easing curve', 'motion design',
       'tangent handle', 'animation curve', 'cubic bezier', 'keyframe diamond', 'speed graph',
@@ -251,7 +251,7 @@ const metadataList = [
     filename: 'Studio Channel Strip Fader Mute & Solo.mp4',
     adobeTitle: 'Studio Audio Mixer Channel Strip Fader Mute Solo and Level Meter',
     shutterstockDesc: 'Tactile three-channel studio audio mixer strip animating vertical volume faders, peak level meters, and physical solo and mute buttons.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'audio mixer', 'channel strip', 'mixing console', 'volume fader', 'mute solo',
       'level meter', 'sound engineering', 'music production', 'podcast mixer', 'studio fader',
@@ -269,7 +269,7 @@ const metadataList = [
     filename: 'Transport Control Bar & Recording Pulse.mp4',
     adobeTitle: 'Studio Transport Control Bar with Recording Pulse and Audio Waveform',
     shutterstockDesc: 'Compact tactile studio transport control pill bar animating record button press, pulsing red indicator, running timecode, and waveform reveal.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'transport bar', 'recording pulse', 'record button', 'audio recorder', 'playback control',
       'studio transport', 'timecode counter', 'mini waveform', 'voice recording', 'podcast recording',
@@ -291,7 +291,7 @@ const metadataList = [
     filename: 'Color Grading Wheel & Exposure Slider.mp4',
     adobeTitle: 'Video Color Grading Wheel Lift Gamma Gain and Exposure Slider UI',
     shutterstockDesc: 'Precision film color grading panel interface animating color balance wheel adjustments for lift, gamma, gain, and exposure value slider.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'color grading', 'color wheel', 'exposure slider', 'color correction', 'film grading',
       'lift gamma gain', 'post production', 'video editing', 'cinematography', 'color balance',
@@ -309,7 +309,7 @@ const metadataList = [
     filename: 'Layer Stack Drag to Reorder & Visibility Toggle.mp4',
     adobeTitle: 'Design Software Layer Stack Drag Reorder and Visibility Toggle UI',
     shutterstockDesc: 'Clean creative software layer stack panel demonstrating tactile drag-and-drop layer reordering, snap placement, and eye visibility toggles.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'layer stack', 'drag reorder', 'visibility toggle', 'design software', 'layers panel',
       'ui micro interaction', 'graphic design', 'compositing layers', 'eye icon', 'layer hierarchy',
@@ -345,7 +345,7 @@ const metadataList = [
     filename: 'Parametric EQ Band & Frequency Sculptor.mp4',
     adobeTitle: 'Audio Parametric Equalizer Band Curve and Frequency Sculptor UI',
     shutterstockDesc: 'Precision audio parametric equalizer interface showing real-time frequency spectrum analysis and tactile bell curve band sculpting nodes.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'parametric eq', 'audio equalizer', 'frequency curve', 'sound sculpting', 'spectrum analyzer',
       'audio mastering', 'music production', 'sound engineering', 'eq band', 'filter curve',
@@ -385,7 +385,7 @@ const metadataList = [
     filename: 'Before-After Split-Screen Comparison Slider.mp4',
     adobeTitle: 'Before and After Split Screen Color Grading Comparison Slider UI',
     shutterstockDesc: 'Tactile split-screen before and after comparison slider module wiping smoothly between raw log footage and graded visual states.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'before after', 'split screen', 'comparison slider', 'wipe slider', 'color grading',
       'log vs graded', 'image comparison', 'video comparison', 'slider handle', 'post production',
@@ -403,7 +403,7 @@ const metadataList = [
     filename: 'Aspect Ratio & Framing Crop Selector.mp4',
     adobeTitle: 'Video Aspect Ratio and Social Media Framing Crop Selector UI',
     shutterstockDesc: 'Clean framing selector interface morphing smoothly between widescreen 16:9, vertical 9:16, and square 1:1 crop aspect ratios for creators.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'aspect ratio', 'framing crop', 'crop selector', 'video framing', 'social media ratio',
       '16 9 to 9 16', 'vertical video', 'widescreen crop', 'square format', 'reframe tool',
@@ -421,7 +421,7 @@ const metadataList = [
     filename: 'Speed Ramp & Time-Remap Curve Module.mp4',
     adobeTitle: 'Video Speed Ramp and Time Remapping Velocity Curve Editor UI',
     shutterstockDesc: 'Precision video editing speed ramp module animating smooth time-remapping velocity curves transitioning from normal speed to fast and slow motion.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'speed ramp', 'time remap', 'velocity curve', 'slow motion', 'fast motion',
       'video editing', 'time remapping', 'speed curve', 'post production', 'editing graph',
@@ -439,7 +439,7 @@ const metadataList = [
     filename: 'Audio Compressor & Gain Reduction Meter.mp4',
     adobeTitle: 'Studio Audio Compressor Dynamics Curve and Gain Reduction Meter',
     shutterstockDesc: 'Tactile audio dynamics compressor module displaying threshold ratio knee curve and live gain reduction metering for sound engineering.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'audio compressor', 'gain reduction', 'dynamics meter', 'threshold ratio', 'sound engineering',
       'audio mastering', 'music production', 'compression curve', 'studio compressor', 'podcast audio',
@@ -457,7 +457,7 @@ const metadataList = [
     filename: 'Beat Grid & BPM Tap-Tempo Metronome.mp4',
     adobeTitle: 'Studio Beat Grid Step Sequencer and BPM Tap Tempo Metronome UI',
     shutterstockDesc: 'Tactile four-beat step sequencer grid and BPM tap-tempo metronome module with rhythmic pendulum swing and crisp button press feedback.',
-    shutterstockCats: 'Technology,The Arts',
+    shutterstockCats: 'Technology,Art',
     keywords: [
       'bpm metronome', 'tap tempo', 'beat grid', 'step sequencer', 'rhythm counter',
       'music production', 'tempo sync', 'beats per minute', 'drum machine', 'audio rhythm',
