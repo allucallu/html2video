@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Color Grading Wheel & Exposure Slider</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Wheel face & thumb cap
+      const C_STONE      = "#E5E3DC"; // Recessed bays & wells
+      const C_STONE_DEEP = "#D4D1C7"; // Slider groove
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_GRID       = "#E3E1D9"; // Polar calibration grid
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, ticks & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Warm grading accent
+      const C_COBALT     = "#2563EB"; // Cool grading accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered squircle console in 2560x1440 with generous safe margins
+      const MOD_W = 820;
+      const MOD_H = 940;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 870
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 250
+      const MOD_R = 36;
+      const PAD_X = 42;
+
+      // Wheel center & radius
+      const WHEEL_CX = LOGICAL_W / 2;
+      const WHEEL_CY = MOD_Y + 414;
+      const WHEEL_R  = 212;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Refined desaturated studio pigment ring (strictly avoids #00FF00 chroma key green!)
+      const RING_STOPS = [
+        [217, 102, 74],  // Warm terracotta (0 deg / right-warm)
+        [218, 165, 72],  // Ochre amber (60 deg)
+        [124, 152, 130], // Muted sage (120 deg — very low saturation, 100% Chroma Key safe!)
+        [82, 146, 166],  // Studio slate-teal (180 deg)
+        [68, 114, 212],  // Precision cobalt (240 deg)
+        [156, 106, 178]  // Muted plum (300 deg)
+      ];
+
+      function sampleStudioSpectrum(angleRad) {
+        let a = ((angleRad % TWO_PI) + TWO_PI) % TWO_PI;
+        const scaled = (a / TWO_PI) * 6;
+        const i0 = Math.floor(scaled) % 6;
+        const i1 = (i0 + 1) % 6;
+        const f = scaled - Math.floor(scaled);
+        const c0 = RING_STOPS[i0];
+        const c1 = RING_STOPS[i1];
+        const r = Math.round(lerp(c0[0], c1[0], f));
+        const g = Math.round(lerp(c0[1], c1[1], f));
+        const b = Math.round(lerp(c0[2], c1[2], f));
+        return `rgb(${r},${g},${b})`;
+      }
+
+      function computeState(sec) {
+        // Tab index: 0 = LIFT, 1 = GAMMA (default), 2 = GAIN
+        let tabPos = 1.0; // continuous for sliding segmented pill
+        let px = 0;       // normalized wheel offset [-1..1]
+        let py = 0;
+        let ev = 0;       // exposure [-1.0 .. +1.0]
+
+        // Phase 1 (0.55s -> 2.85s): Warm GAMMA push (+0.58, -0.34) & Exposure +0.65 EV
+        if (sec >= 0.55 && sec < 3.55) {
+          const u = easeOutStrong(seg(sec, 0.55, 2.45));
+          px = lerp(0, 0.58, u);
+          py = lerp(0, -0.34, u);
+          ev = lerp(0, 0.65, easeOutStrong(seg(sec, 0.85, 2.70)));
+          tabPos = 1.0;
+        }
+        // Phase 2 (3.55s -> 6.85s): Switch tab to GAIN (2), sweep to cool-cobalt (-0.52, +0.38), EV -0.25
+        else if (sec >= 3.55 && sec < 6.85) {
+          tabPos = lerp(1.0, 2.0, easeOutStrong(seg(sec, 3.55, 4.05)));
+          const u = easeInOutStrong(seg(sec, 3.85, 5.75));
+          px = lerp(0.58, -0.52, u);
+          py = lerp(-0.34, 0.38, u);
+          ev = lerp(0.65, -0.25, easeInOutStrong(seg(sec, 4.05, 5.90)));
+        }
+        // Phase 3 (6.85s -> 9.55s): Smooth synchronized reset to exact t=0 (GAMMA, 0, 0, 0.00 EV)
+        else if (sec >= 6.85 && sec < 9.55) {
+          tabPos = lerp(2.0, 1.0, easeInOutStrong(seg(sec, 6.85, 7.45)));
+          const u = easeInOutStrong(seg(sec, 7.05, 9.35));
+          px = lerp(-0.52, 0, u);
+          py = lerp(0.38, 0, u);
+          ev = lerp(-0.25, 0, easeInOutStrong(seg(sec, 7.15, 9.35)));
+        }
+
+        const mag = Math.hypot(px, py);
+        const isWarm = px >= 0;
+        const accentColor = mag < 0.08 ? C_CHARCOAL : (isWarm ? C_VERMILION : C_COBALT);
+
+        return {
+          tabPos,
+          px,
+          py,
+          ev,
+          mag,
+          isWarm,
+          accentColor
+        };
+      }
+
+      function formatSigned(val, decimals) {
+        const r = Math.round(val * Math.pow(10, decimals)) / Math.pow(10, decimals);
+        if (Math.abs(r) < 0.005) return (decimals === 2 ? "+0.00" : "+00");
+        const sign = r > 0 ? "+" : "-";
+        const abs = Math.abs(r);
+        if (decimals === 0) {
+          const i = Math.round(abs);
+          return sign + (i < 10 ? "0" + i : "" + i);
+        }
+        return sign + abs.toFixed(decimals);
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Squircle Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR + SEGMENTED CONTROL (LIFT | GAMMA | GAIN)
+        const headY = MOD_Y + 58;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.accentColor;
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("COLOR WHEEL", ledX + 22, headY + 1);
+
+        // Segmented Control Well (LIFT | GAMMA | GAIN)
+        const segW = 288;
+        const segH = 42;
+        const segX = MOD_X + MOD_W - PAD_X - segW;
+        const segY = headY - segH / 2;
+        const tabW = (segW - 8) / 3;
+
+        roundRectPath(segX, segY, segW, segH, 12);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Sliding active pill (Direction-aware transition)
+        const pillX = segX + 4 + st.tabPos * tabW;
+        roundRectPath(pillX, segY + 4, tabW, segH - 8, 9);
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fill();
+
+        const tabNames = ["LIFT", "GAMMA", "GAIN"];
+        ctx.font = `600 13px ${FONT_SANS}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (let i = 0; i < 3; i++) {
+          const dist = Math.abs(st.tabPos - i);
+          ctx.fillStyle = dist < 0.45 ? C_ALABASTER : C_SLATE;
+          ctx.fillText(tabNames[i], segX + 4 + i * tabW + tabW / 2, headY + 1);
+        }
+
+        // Header divider rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 100);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 100);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. COLOR GRADING WHEEL WELL
+        // Outer recessed collar
+        ctx.beginPath();
+        ctx.arc(WHEEL_CX, WHEEL_CY, WHEEL_R + 34, 0, TWO_PI);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // 72-segment desaturated studio pigment ring (Chroma Key safe!)
+        const SEG_N = 72;
+        const ringR = WHEEL_R + 17;
+        for (let s = 0; s < SEG_N; s++) {
+          const a0 = (s / SEG_N) * TWO_PI - 0.015;
+          const a1 = ((s + 1) / SEG_N) * TWO_PI + 0.015;
+          ctx.beginPath();
+          ctx.arc(WHEEL_CX, WHEEL_CY, ringR, a0, a1);
+          ctx.lineWidth = 14;
+          ctx.lineCap = "butt";
+          ctx.strokeStyle = sampleStudioSpectrum((a0 + a1) / 2);
+          ctx.stroke();
+        }
+
+        // Subtle outer vectorscope markers (R, Y, G, C, B, M)
+        const VEC_LABELS = [
+          { a: 0,           t: "R" },
+          { a: Math.PI / 3, t: "Y" },
+          { a: (2 * Math.PI) / 3, t: "G" },
+          { a: Math.PI,     t: "C" },
+          { a: (4 * Math.PI) / 3, t: "B" },
+          { a: (5 * Math.PI) / 3, t: "M" }
+        ];
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (const vl of VEC_LABELS) {
+          const lx = WHEEL_CX + Math.cos(vl.a) * (WHEEL_R + 50);
+          const ly = WHEEL_CY + Math.sin(vl.a) * (WHEEL_R + 50);
+          ctx.fillStyle = C_SLATE;
+          ctx.fillText(vl.t, lx, ly);
+        }
+
+        // Inner warm paper wheel face
+        ctx.beginPath();
+        ctx.arc(WHEEL_CX, WHEEL_CY, WHEEL_R, 0, TWO_PI);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Polar calibration rings & orthogonal crosshairs inside wheel
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(WHEEL_CX, WHEEL_CY, WHEEL_R - 2, 0, TWO_PI);
+        ctx.clip();
+
+        // Subtle directional tint wash around active puck
+        const puckX = WHEEL_CX + st.px * (WHEEL_R - 28);
+        const puckY = WHEEL_CY + st.py * (WHEEL_R - 28);
+        if (st.mag > 0.02) {
+          const grad = ctx.createRadialGradient(puckX, puckY, 8, puckX, puckY, 190);
+          if (st.isWarm) {
+            grad.addColorStop(0, `rgba(230, 59, 46, ${(0.16 * st.mag).toFixed(3)})`);
+            grad.addColorStop(1, "rgba(230, 59, 46, 0)");
+          } else {
+            grad.addColorStop(0, `rgba(37, 99, 235, ${(0.16 * st.mag).toFixed(3)})`);
+            grad.addColorStop(1, "rgba(37, 99, 235, 0)");
+          }
+          ctx.fillStyle = grad;
+          ctx.fillRect(WHEEL_CX - WHEEL_R, WHEEL_CY - WHEEL_R, WHEEL_R * 2, WHEEL_R * 2);
+        }
+
+        // Concentric polar rings
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = C_GRID;
+        for (const rf of [0.33, 0.66]) {
+          ctx.beginPath();
+          ctx.arc(WHEEL_CX, WHEEL_CY, WHEEL_R * rf, 0, TWO_PI);
+          ctx.stroke();
+        }
+
+        // Orthogonal crosshair axes
+        ctx.beginPath();
+        ctx.moveTo(WHEEL_CX - WHEEL_R, WHEEL_CY);
+        ctx.lineTo(WHEEL_CX + WHEEL_R, WHEEL_CY);
+        ctx.moveTo(WHEEL_CX, WHEEL_CY - WHEEL_R);
+        ctx.lineTo(WHEEL_CX, WHEEL_CY + WHEEL_R);
+        ctx.stroke();
+        ctx.restore();
+
+        // Center neutral reticle dot
+        ctx.beginPath();
+        ctx.arc(WHEEL_CX, WHEEL_CY, 5, 0, TWO_PI);
+        ctx.fillStyle = C_SLATE_DIM;
+        ctx.fill();
+
+        // Vector offset line (Line drawing from center to puck)
+        if (st.mag > 0.02) {
+          ctx.beginPath();
+          ctx.moveTo(WHEEL_CX, WHEEL_CY);
+          ctx.lineTo(puckX, puckY);
+          ctx.lineWidth = 3;
+          ctx.lineCap = "round";
+          ctx.strokeStyle = st.accentColor;
+          ctx.stroke();
+        }
+
+        // Machined Target Puck
+        ctx.beginPath();
+        ctx.arc(puckX, puckY, 18, 0, TWO_PI);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(puckX, puckY, 6.5, 0, TWO_PI);
+        ctx.fillStyle = st.accentColor;
+        ctx.fill();
+
+        // Compact TEMP & TINT tabular telemetry pills flanking bottom of wheel
+        const subY = WHEEL_CY + WHEEL_R + 68;
+        const pillW = 176;
+        const pillH = 38;
+
+        const drawCoordPill = (cx, label, valStr) => {
+          roundRectPath(cx - pillW / 2, subY - pillH / 2, pillW, pillH, 10);
+          ctx.fillStyle = C_STONE;
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = C_HAIRLINE;
+          ctx.stroke();
+
+          ctx.font = `600 13px ${FONT_MONO}`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = C_SLATE;
+          ctx.fillText(label, cx - pillW / 2 + 16, subY + 1);
+
+          ctx.font = `600 16px ${FONT_MONO}`;
+          ctx.fillStyle = C_CHARCOAL;
+          drawTabularText(valStr, cx + pillW / 2 - 18, subY + 1, 11.2, "right");
+        };
+
+        drawCoordPill(WHEEL_CX - 150, "TEMP", formatSigned(st.px * 32, 0));
+        drawCoordPill(WHEEL_CX + 150, "TINT", formatSigned(-st.py * 24, 0));
+
+        // 5. BOTTOM EXPOSURE SLIDER WELL
+        const expX = MOD_X + PAD_X;
+        const expW = MOD_W - PAD_X * 2;
+        const expH = 128;
+        const expY = MOD_Y + MOD_H - expH - 38;
+
+        roundRectPath(expX, expY, expW, expH, 18);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Top row inside Exposure well: label + live tabular EV readout
+        const expHeadY = expY + 34;
+        ctx.font = `700 15px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("EXPOSURE", expX + 26, expHeadY);
+
+        ctx.font = `600 22px ${FONT_MONO}`;
+        ctx.fillStyle = Math.abs(st.ev) < 0.04 ? C_CHARCOAL : (st.ev > 0 ? C_VERMILION : C_COBALT);
+        drawTabularText(formatSigned(st.ev, 2), expX + expW - 64, expHeadY, 15.0, "right");
+
+        ctx.font = `600 14px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("EV", expX + expW - 26, expHeadY + 2);
+
+        // Slider groove & bipolar fill from center 0.00
+        const slStart = expX + 36;
+        const slEnd = expX + expW - 36;
+        const slMid = (slStart + slEnd) / 2;
+        const slY = expY + 84;
+        const halfLen = (slEnd - slStart) / 2;
+
+        // Groove track
+        roundRectPath(slStart, slY - 5, slEnd - slStart, 10, 5);
+        ctx.fillStyle = C_STONE_DEEP;
+        ctx.fill();
+
+        // Scale ticks (-1, 0, +1)
+        for (let t = -4; t <= 4; t++) {
+          const tx = slMid + (t / 4) * halfLen;
+          const isZero = t === 0;
+          ctx.beginPath();
+          ctx.moveTo(tx, slY - (isZero ? 16 : 12));
+          ctx.lineTo(tx, slY - 8);
+          ctx.lineWidth = isZero ? 2.2 : 1.4;
+          ctx.strokeStyle = isZero ? C_CHARCOAL : C_SLATE_DIM;
+          ctx.stroke();
+        }
+
+        // Active bipolar fill bar from 0 to current EV
+        const thumbX = slMid + st.ev * halfLen;
+        if (Math.abs(thumbX - slMid) > 2) {
+          const bx = Math.min(slMid, thumbX);
+          const bw = Math.abs(thumbX - slMid);
+          roundRectPath(bx, slY - 5, bw, 10, 5);
+          ctx.fillStyle = st.ev > 0 ? C_VERMILION : C_COBALT;
+          ctx.fill();
+        }
+
+        // Tactile vertical Braun/TE slider thumb cap
+        const tw = 26;
+        const th = 42;
+        roundRectPath(thumbX - tw / 2, slY - th / 2, tw, th, 8);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Crisp vertical center datum line on thumb cap
+        ctx.beginPath();
+        ctx.moveTo(thumbX, slY - 11);
+        ctx.lineTo(thumbX, slY + 11);
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = Math.abs(st.ev) < 0.04 ? C_CHARCOAL : (st.ev > 0 ? C_VERMILION : C_COBALT);
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

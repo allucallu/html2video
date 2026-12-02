@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Audio Compressor & Gain Reduction Meter</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Transfer graph surface
+      const C_STONE      = "#E5E3DC"; // Recessed bays & wells
+      const C_STONE_DEEP = "#D4D1C7"; // Inactive meter segments
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_GRID       = "#E7E5DE"; // Calibration grid
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, curve & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Gain Reduction (GR) accent
+      const C_COBALT     = "#2563EB"; // Threshold knee accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered compressor console in 2560x1440 with generous safe margins
+      const MOD_W = 1060;
+      const MOD_H = 820;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 750
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 310
+      const MOD_R = 34;
+      const PAD_X = 40;
+
+      // Left square transfer-curve graph bay
+      const GRAPH_X = MOD_X + PAD_X + 46;
+      const GRAPH_Y = MOD_Y + 132;
+      const GRAPH_S = 540; // 540x540 square
+
+      // Right meters & telemetry column
+      const RIGHT_X = GRAPH_X + GRAPH_S + 34;
+      const RIGHT_W = (MOD_X + MOD_W - PAD_X) - RIGHT_X; // 360
+
+      const RATIO = 4.0; // 4:1 studio vocal/bus compression
+      const KNEE_DB = 6.0;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Soft-knee audio compressor transfer function: inputDb (-48..0) -> outputDb (-48..0)
+      function compressDb(inDb, threshDb) {
+        const halfKnee = KNEE_DB / 2;
+        const diff = inDb - threshDb;
+        if (diff <= -halfKnee) {
+          return inDb;
+        } else if (diff >= halfKnee) {
+          return threshDb + diff / RATIO;
+        } else {
+          const x = diff + halfKnee;
+          return inDb + ((1 / RATIO - 1) * x * x) / (2 * KNEE_DB);
+        }
+      }
+
+      // Pure integer-harmonic periodic input signal in dB (-34 .. -4 dB)
+      function sampleInputDb(phase) {
+        const s =
+          -17.5 +
+          7.8 * Math.sin(phase * 4 + 0.2) +
+          4.4 * Math.cos(phase * 7 - 0.6) +
+          2.6 * Math.sin(phase * 11 + 0.9);
+        return Math.max(-42, Math.min(-2, s));
+      }
+
+      // Map dB (-48..0) to square graph coordinates
+      function dbToGX(db) { return GRAPH_X + ((db + 48) / 48) * GRAPH_S; }
+      function dbToGY(db) { return GRAPH_Y + GRAPH_S - ((db + 48) / 48) * GRAPH_S; }
+
+      function computeState(sec, phase) {
+        // Threshold glides -12 dB -> -24 dB -> -12 dB
+        let threshDb = -12.0;
+        let isSweeping = 0;
+
+        if (sec >= 0.90 && sec < 4.40) {
+          const u = easeOutStrong(seg(sec, 0.90, 3.80));
+          threshDb = lerp(-12.0, -24.0, u);
+          isSweeping = Math.sin(seg(sec, 0.90, 3.80) * Math.PI);
+        } else if (sec >= 4.40 && sec < 6.20) {
+          threshDb = -24.0;
+        } else if (sec >= 6.20 && sec < 9.45) {
+          const u = easeInOutStrong(seg(sec, 6.20, 9.35));
+          threshDb = lerp(-24.0, -12.0, u);
+          isSweeping = Math.sin(seg(sec, 6.20, 9.35) * Math.PI);
+        }
+
+        const inDb = sampleInputDb(phase);
+        const outDb = compressDb(inDb, threshDb);
+        const grDb = Math.max(0, inDb - outDb); // positive dB of reduction (0..15)
+        const isCompressing = grDb > 0.35;
+
+        return { threshDb, inDb, outDb, grDb, isCompressing, isSweeping };
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec, phase);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.isCompressing ? C_VERMILION : C_CHARCOAL;
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("COMPRESSOR", ledX + 22, headY + 1);
+
+        // Right header badges: RATIO 4:1 | SOFT KNEE | GR ACTIVE
+        const rightEnd = MOD_X + MOD_W - PAD_X;
+        const drawHeaderPill = (rx, w, label, bg, fg, border) => {
+          roundRectPath(rx - w, headY - 16, w, 32, 16);
+          ctx.fillStyle = bg;
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = border;
+          ctx.stroke();
+          ctx.font = `600 12px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = fg;
+          ctx.fillText(label, rx - w / 2, headY + 1);
+        };
+
+        drawHeaderPill(
+          rightEnd,
+          118,
+          st.isCompressing ? "GR ACTIVE" : "STANDBY",
+          st.isCompressing ? C_VERMILION : C_STONE,
+          st.isCompressing ? C_ALABASTER : C_SLATE,
+          st.isCompressing ? C_VERMILION : C_HAIRLINE
+        );
+        drawHeaderPill(rightEnd - 128, 108, "RATIO 4:1", C_PAPER, C_CHARCOAL, C_HAIRLINE);
+        drawHeaderPill(rightEnd - 246, 114, "SOFT KNEE", C_STONE, C_SLATE, C_HAIRLINE);
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. LEFT TRANSFER-CURVE GRAPH BAY
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_S, GRAPH_S, 18);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.save();
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_S, GRAPH_S, 18);
+        ctx.clip();
+
+        // Grid (-36, -24, -12 dB)
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = C_GRID;
+        for (const db of [-36, -24, -12]) {
+          const x = dbToGX(db);
+          const y = dbToGY(db);
+          ctx.beginPath();
+          ctx.moveTo(x, GRAPH_Y); ctx.lineTo(x, GRAPH_Y + GRAPH_S);
+          ctx.moveTo(GRAPH_X, y); ctx.lineTo(GRAPH_X + GRAPH_S, y);
+          ctx.stroke();
+        }
+
+        // Dashed 1:1 unity reference diagonal
+        ctx.save();
+        ctx.setLineDash([7, 7]);
+        ctx.beginPath();
+        ctx.moveTo(dbToGX(-48), dbToGY(-48));
+        ctx.lineTo(dbToGX(0), dbToGY(0));
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = "#CFCBC0";
+        ctx.stroke();
+        ctx.restore();
+
+        // Shaded Gain Reduction wedge between 1:1 line and compressed curve
+        ctx.beginPath();
+        const SAMPLES = 96;
+        for (let i = 0; i <= SAMPLES; i++) {
+          const db = -48 + (i / SAMPLES) * 48;
+          const x = dbToGX(db);
+          const y = dbToGY(compressDb(db, st.threshDb));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineTo(dbToGX(0), dbToGY(0));
+        ctx.lineTo(dbToGX(-48), dbToGY(-48));
+        ctx.closePath();
+        ctx.fillStyle = "rgba(230, 59, 46, 0.11)";
+        ctx.fill();
+
+        // Dashed Cobalt Threshold Guide Line (vertical + horizontal at knee)
+        const thX = dbToGX(st.threshDb);
+        const thY = dbToGY(st.threshDb);
+        ctx.save();
+        ctx.setLineDash([5, 5]);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = C_COBALT;
+        ctx.beginPath();
+        ctx.moveTo(thX, GRAPH_Y); ctx.lineTo(thX, GRAPH_Y + GRAPH_S);
+        ctx.moveTo(GRAPH_X, thY); ctx.lineTo(thX, thY);
+        ctx.stroke();
+        ctx.restore();
+
+        // Main Transfer Curve (Charcoal #18181A)
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const db = -48 + (i / SAMPLES) * 48;
+          const x = dbToGX(db);
+          const y = dbToGY(compressDb(db, st.threshDb));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Knee Threshold Node (Cobalt)
+        ctx.beginPath();
+        ctx.arc(thX, dbToGY(compressDb(st.threshDb, st.threshDb)), 9, 0, TWO_PI);
+        ctx.fillStyle = st.isSweeping > 0.2 ? C_COBALT : C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_COBALT;
+        ctx.stroke();
+
+        // Live Signal Dot & Real-Time GR Drop Line
+        const sigX = dbToGX(st.inDb);
+        const sigY = dbToGY(st.outDb);
+        const unityY = dbToGY(st.inDb);
+
+        if (st.grDb > 0.3) {
+          ctx.beginPath();
+          ctx.moveTo(sigX, unityY);
+          ctx.lineTo(sigX, sigY);
+          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = C_VERMILION;
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(sigX, sigY, 12, 0, TWO_PI);
+        ctx.fillStyle = st.isCompressing ? C_VERMILION : C_CHARCOAL;
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_ALABASTER;
+        ctx.stroke();
+
+        ctx.restore(); // end graph clip
+
+        // Axis labels (INPUT dB & OUTPUT dB)
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (const db of [0, -12, -24, -36, -48]) {
+          ctx.fillText(String(db), GRAPH_X - 12, dbToGY(db));
+        }
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (const db of [-48, -36, -24, -12, 0]) {
+          ctx.fillText(String(db), dbToGX(db), GRAPH_Y + GRAPH_S + 14);
+        }
+
+        // Bottom axis title
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("INPUT (dB)", GRAPH_X + GRAPH_S / 2, GRAPH_Y + GRAPH_S + 40);
+
+        // 5. RIGHT COLUMN: DUAL METER PANEL (GR Top-Down + OUT Bottom-Up) & READOUTS
+        const meterBayH = 382;
+        roundRectPath(RIGHT_X, GRAPH_Y, RIGHT_W, meterBayH, 18);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Meter Titles
+        const grColX = RIGHT_X + 76;
+        const outColX = RIGHT_X + RIGHT_W - 118;
+        const mTop = GRAPH_Y + 52;
+        const mH = 296;
+        const SEG_N = 14;
+        const segGap = 5;
+        const segH = (mH - segGap * (SEG_N - 1)) / SEG_N;
+        const segW = 64;
+
+        ctx.font = `700 14px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_VERMILION;
+        ctx.fillText("GR (dB)", grColX + segW / 2, GRAPH_Y + 28);
+
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("OUT", outColX + segW / 2, GRAPH_Y + 28);
+
+        // GR Meter (lights TOP-DOWN from 0 dB to -12 dB!)
+        const grNorm = clamp01(st.grDb / 12.0);
+        const grLit = Math.round(grNorm * SEG_N);
+        for (let s = 0; s < SEG_N; s++) {
+          const sy = mTop + s * (segH + segGap);
+          roundRectPath(grColX, sy, segW, segH, 4);
+          ctx.fillStyle = s < grLit ? C_VERMILION : C_STONE_DEEP;
+          ctx.fill();
+        }
+
+        // Center dB scale between GR and OUT meters
+        ctx.font = `600 11px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.textAlign = "center";
+        const scaleMidX = (grColX + segW + outColX) / 2;
+        for (const [frac, lbl] of [[0, "0"], [0.33, "-4"], [0.66, "-8"], [1.0, "-12"]]) {
+          ctx.fillText(lbl, scaleMidX, mTop + frac * (mH - segH) + segH / 2);
+        }
+
+        // OUT Meter (lights BOTTOM-UP!)
+        const outNorm = clamp01((st.outDb + 42) / 40);
+        const outLit = Math.round(outNorm * SEG_N);
+        for (let s = 0; s < SEG_N; s++) {
+          const sy = mTop + mH - (s + 1) * segH - s * segGap;
+          let col = C_STONE_DEEP;
+          if (s < outLit) col = s >= 11 ? C_COBALT : C_CHARCOAL;
+          roundRectPath(outColX, sy, segW, segH, 4);
+          ctx.fillStyle = col;
+          ctx.fill();
+        }
+
+        // Bottom Readout Wells (THRESH & GAIN RED)
+        const cardY = GRAPH_Y + meterBayH + 20;
+        const cardH = 138;
+        roundRectPath(RIGHT_X, cardY, RIGHT_W, cardH, 18);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Row 1: THRESHOLD
+        const r1Y = cardY + 42;
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("THRESHOLD", RIGHT_X + 24, r1Y);
+
+        ctx.font = `600 24px ${FONT_MONO}`;
+        ctx.fillStyle = st.isSweeping > 0.2 ? C_COBALT : C_CHARCOAL;
+        drawTabularText(st.threshDb.toFixed(1) + " dB", RIGHT_X + RIGHT_W - 24, r1Y, 15.5, "right");
+
+        // Divider
+        ctx.beginPath();
+        ctx.moveTo(RIGHT_X + 24, cardY + 70);
+        ctx.lineTo(RIGHT_X + RIGHT_W - 24, cardY + 70);
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Row 2: GAIN REDUCTION
+        const r2Y = cardY + 100;
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("GAIN RED", RIGHT_X + 24, r2Y);
+
+        const grStr = (st.grDb > 0.05 ? "-" : " ") + st.grDb.toFixed(1) + " dB";
+        ctx.font = `600 24px ${FONT_MONO}`;
+        ctx.fillStyle = st.isCompressing ? C_VERMILION : C_CHARCOAL;
+        drawTabularText(grStr, RIGHT_X + RIGHT_W - 24, r2Y, 15.5, "right");
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

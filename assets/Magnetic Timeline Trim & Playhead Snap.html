@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Magnetic Timeline Trim & Playhead Snap</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control (Braun / Teenage Engineering / Ableton)
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware surface
+      const C_PAPER      = "#FAF9F5"; // Secondary clip surface
+      const C_STONE      = "#E5E3DC"; // Recessed wells & bays
+      const C_STONE_DEEP = "#D8D5CC"; // Exposed timeline gap / inner bevel
+      const C_HAIRLINE   = "#C9C6BC"; // Subtle calibration grid
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, icons & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels & ticks
+      const C_SLATE_DIM  = "#A7A59E"; // Inactive LEDs & muted glyphs
+      const C_VERMILION  = "#E63B2E"; // Playhead & active trim accent
+      const C_COBALT     = "#2563EB"; // Magnetic snap & ripple accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered hardware console in 2560x1440 with generous safe margins (420px X, 420px Y)
+      const MOD_W = 1720;
+      const MOD_H = 600;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 420
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 420
+      const MOD_R = 28;
+
+      // Internal layout coordinates (relative to logical 2K space)
+      const PAD_X = 36;
+      const HEADER_H = 98;
+      const RULER_Y = MOD_Y + HEADER_H;
+      const RULER_H = 64;
+      const BAY_Y = RULER_Y + RULER_H;
+      const BAY_H = 354;
+      const FOOTER_Y = BAY_Y + BAY_H;
+      const FOOTER_H = MOD_H - (HEADER_H + RULER_H + BAY_H); // 84
+
+      const GUTTER_W = 92;
+      const TRACK_X = MOD_X + PAD_X + GUTTER_W; // 548
+      const TRACK_W = MOD_W - PAD_X * 2 - GUTTER_W; // 1556
+
+      const V1_Y = BAY_Y + 24;
+      const V1_H = 186;
+      const A1_Y = V1_Y + V1_H + 18;
+      const A1_H = 102;
+
+      // Timeline clip base geometry (in px along TRACK_W)
+      const CLIP_A_INIT_W = 780;
+      const CLIP_A_TRIM_W = 520; // -260px trim
+      const CLIP_B_W      = 660;
+      const PLAYHEAD_INIT = 220;
+
+      // Exact cubic-bezier solver (Newton-Raphson) for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+
+        function sampleX(t) { return ((ax * t + bx) * t + cx) * t; }
+        function sampleY(t) { return ((ay * t + by) * t + cy) * t; }
+        function sampleDerivX(t) { return (3 * ax * t + 2 * bx) * t + cx; }
+
+        return function (x) {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const dx = sampleX(t) - x;
+            const d = sampleDerivX(t);
+            if (Math.abs(dx) < 1e-6) break;
+            if (Math.abs(d) < 1e-6) break;
+            t -= dx / d;
+          }
+          return sampleY(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      // Emil Kowalski sanctioned curves
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      // Deterministic damped spring impulse (0 at u=0, peaks, settles smoothly to 0 by u=1)
+      function dampedImpulse(u, freq) {
+        if (u <= 0 || u >= 1) return 0;
+        const env = Math.exp(-5.5 * u) * (1 - u);
+        return Math.sin(u * Math.PI * freq) * env;
+      }
+
+      // Rounded rectangle path helper
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      // Tabular monospace text renderer (zero horizontal digit jitter)
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Format frame index (24fps) into HH:MM:SS:FF
+      function formatTimecode(totalFrames) {
+        const f = Math.max(0, Math.round(totalFrames));
+        const ff = f % 24;
+        const totalSec = Math.floor(f / 24);
+        const ss = totalSec % 60;
+        const mm = Math.floor(totalSec / 60) % 60;
+        const hh = Math.floor(totalSec / 3600);
+        const p2 = (n) => (n < 10 ? "0" + n : "" + n);
+        return `${p2(hh)}:${p2(mm)}:${p2(ss)}:${p2(ff)}`;
+      }
+
+      // Deterministic audio waveform height generator (zero Math.random)
+      function sampleWave(clipId, idx) {
+        const seed = clipId === 1 ? 0.0 : 2.35;
+        const a = Math.abs(Math.sin(idx * 0.41 + seed));
+        const b = Math.abs(Math.cos(idx * 0.87 + seed * 1.7));
+        const c = Math.abs(Math.sin(idx * 0.19 - seed * 0.6));
+        const env = 0.22 + 0.78 * (0.48 * a + 0.34 * b + 0.18 * c);
+        return clamp01(env);
+      }
+
+      // Compute full deterministic state at time `sec` in [0, LOOP_SEC)
+      function computeState(sec) {
+        let clipAW = CLIP_A_INIT_W;
+        let clipBX = CLIP_A_INIT_W;
+        let playheadX = PLAYHEAD_INIT;
+        let snapActive = 0;
+        let snapFlash = 0;
+        let trimActive = 0;
+        let trimPress = 0;
+        let rippleActive = 0;
+        let spliceFlash = 0;
+        let playheadSpring = 0;
+        let deltaPillAlpha = 0;
+        let deltaFrames = 0;
+
+        // Phase 1 (0.4s -> 1.75s): Playhead scrubs to cut point (780) & magnetic snaps
+        if (sec >= 0.4 && sec < 2.2) {
+          const u = easeOutStrong(seg(sec, 0.4, 1.75));
+          playheadX = PLAYHEAD_INIT + (CLIP_A_INIT_W - PLAYHEAD_INIT) * u;
+          if (sec >= 1.55) {
+            const su = seg(sec, 1.55, 2.2);
+            snapActive = easeOutStrong(seg(sec, 1.55, 1.72));
+            snapFlash = (1 - easeOutStrong(seg(sec, 1.68, 2.2))) * snapActive;
+            playheadSpring = dampedImpulse(seg(sec, 1.62, 2.15), 2.5) * 5.0;
+          }
+        }
+        // Phase 2 (2.2s -> 4.2s): Trim handle engages & drags Clip A left with subtle rubber-band
+        else if (sec >= 2.2 && sec < 4.2) {
+          snapActive = 1 - easeOutStrong(seg(sec, 2.2, 2.45));
+          trimActive = easeOutStrong(seg(sec, 2.2, 2.38)) * (1 - easeOutStrong(seg(sec, 3.95, 4.2)));
+          trimPress = easeOutStrong(seg(sec, 2.22, 2.36)) * (1 - easeOutStrong(seg(sec, 3.88, 4.12)));
+
+          const dragU = easeInOutStrong(seg(sec, 2.42, 3.72));
+          // Subtle tactile rubber-band overshoot at the end of the drag
+          const rb = dampedImpulse(seg(sec, 3.65, 4.08), 1.5) * -9.0;
+          clipAW = CLIP_A_INIT_W + (CLIP_A_TRIM_W - CLIP_A_INIT_W) * dragU + rb;
+          clipBX = CLIP_A_INIT_W;
+          playheadX = clipAW;
+
+          deltaPillAlpha = easeOutStrong(seg(sec, 2.35, 2.55)) * (1 - easeOutStrong(seg(sec, 3.92, 4.18)));
+          deltaFrames = Math.round(((clipAW - CLIP_A_INIT_W) / 260) * 36); // -36 frames (-01:12)
+        }
+        // Phase 3 (4.2s -> 5.4s): Ripple close (Clip B glides left to snap flush to Clip A)
+        else if (sec >= 4.2 && sec < 5.4) {
+          clipAW = CLIP_A_TRIM_W;
+          playheadX = CLIP_A_TRIM_W;
+          const ru = easeOutStrong(seg(sec, 4.32, 5.18));
+          clipBX = CLIP_A_INIT_W + (CLIP_A_TRIM_W - CLIP_A_INIT_W) * ru;
+
+          rippleActive = easeOutStrong(seg(sec, 4.24, 4.42)) * (1 - easeOutStrong(seg(sec, 5.15, 5.4)));
+          if (sec >= 5.05) {
+            const sfU = seg(sec, 5.05, 5.4);
+            spliceFlash = Math.sin(sfU * Math.PI);
+            snapActive = spliceFlash * 0.9;
+            playheadSpring = dampedImpulse(seg(sec, 5.08, 5.4), 2.0) * -4.0;
+          }
+        }
+        // Phase 4 (5.4s -> 6.6s): Clean reading hold
+        else if (sec >= 5.4 && sec < 6.6) {
+          clipAW = CLIP_A_TRIM_W;
+          clipBX = CLIP_A_TRIM_W;
+          playheadX = CLIP_A_TRIM_W;
+        }
+        // Phase 5 (6.6s -> 9.6s): Synchronized undo & playhead return to exact t=0
+        else if (sec >= 6.6 && sec < 9.6) {
+          const undoU = easeInOutStrong(seg(sec, 6.65, 8.15));
+          clipAW = CLIP_A_TRIM_W + (CLIP_A_INIT_W - CLIP_A_TRIM_W) * undoU;
+          clipBX = clipAW;
+
+          if (sec < 8.15) {
+            playheadX = clipAW;
+          } else {
+            const retU = easeInOutStrong(seg(sec, 8.2, 9.48));
+            playheadX = CLIP_A_INIT_W + (PLAYHEAD_INIT - CLIP_A_INIT_W) * retU;
+          }
+        }
+        // Phase 6 (9.6s -> 10.0s) & (0.0s -> 0.4s): Exact resting state
+        else {
+          clipAW = CLIP_A_INIT_W;
+          clipBX = CLIP_A_INIT_W;
+          playheadX = PLAYHEAD_INIT;
+        }
+
+        // Convert playheadX to deterministic timecode (base 00:04:08:00 + offset)
+        const baseFrames = (4 * 60 + 8) * 24; // 00:04:08:00
+        const pxToFrames = 144 / 1040; // ~144 frames across 1040px
+        const currentFrames = baseFrames + Math.round(playheadX * pxToFrames);
+        const outFrames = baseFrames + Math.round(clipAW * pxToFrames);
+
+        return {
+          clipAW,
+          clipBX,
+          playheadX: playheadX + playheadSpring,
+          snapActive,
+          snapFlash,
+          trimActive,
+          trimPress,
+          rippleActive,
+          spliceFlash,
+          deltaPillAlpha,
+          deltaFrames,
+          currentFrames,
+          outFrames
+        };
+      }
+
+      // Draw a flat Swiss hardware status pill
+      function drawStatusPill(x, y, w, h, label, activeAmt, activeColor) {
+        ctx.save();
+        roundRectPath(x, y, w, h, h / 2);
+        // Base stone fill
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        if (activeAmt > 0.01) {
+          ctx.globalAlpha = activeAmt;
+          ctx.fillStyle = activeColor;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = activeAmt > 0.5 ? activeColor : C_HAIRLINE;
+        ctx.stroke();
+
+        // Status LED dot inside pill
+        const dotX = x + 18;
+        const dotY = y + h / 2;
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, 4.5, 0, TWO_PI);
+        ctx.fillStyle = activeAmt > 0.5 ? C_ALABASTER : C_SLATE_DIM;
+        ctx.fill();
+
+        ctx.font = `600 15px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = activeAmt > 0.5 ? C_ALABASTER : C_SLATE;
+        ctx.fillText(label, x + 31, dotY + 0.5);
+        ctx.restore();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Pure solid Chroma Key background (#00FF00) — zero outer shadow spill
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis (Alabaster #F4F3EE + crisp Charcoal border)
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner chassis hairline
+        roundRectPath(MOD_X + 10, MOD_Y + 10, MOD_W - 20, MOD_H - 20, MOD_R - 8);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headCenterY = MOD_Y + HEADER_H / 2 + 2;
+
+        // Left hardware branding-free identifier & active LED
+        const mainLedX = MOD_X + PAD_X + 12;
+        ctx.beginPath();
+        ctx.arc(mainLedX, headCenterY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.trimActive > 0.35 ? C_VERMILION : (st.snapActive > 0.35 || st.rippleActive > 0.35 ? C_COBALT : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("TIMELINE", mainLedX + 22, headCenterY + 1);
+
+        // Subtle vertical divider
+        ctx.beginPath();
+        ctx.moveTo(mainLedX + 144, headCenterY - 14);
+        ctx.lineTo(mainLedX + 144, headCenterY + 14);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Status pills: SNAP, TRIM, RIPPLE
+        drawStatusPill(mainLedX + 164, headCenterY - 17, 110, 34, "SNAP", Math.max(st.snapActive, st.spliceFlash), C_COBALT);
+        drawStatusPill(mainLedX + 286, headCenterY - 17, 108, 34, "TRIM", st.trimActive, C_VERMILION);
+        drawStatusPill(mainLedX + 406, headCenterY - 17, 126, 34, "RIPPLE", st.rippleActive, C_COBALT);
+
+        // Right-aligned recessed Timecode LCD Well
+        const tcW = 292;
+        const tcH = 48;
+        const tcX = MOD_X + MOD_W - PAD_X - tcW;
+        const tcY = headCenterY - tcH / 2;
+
+        roundRectPath(tcX, tcY, tcW, tcH, 10);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Small "TC" tag inside well
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("TC", tcX + 16, headCenterY + 1);
+
+        // Crisp tabular timecode digits
+        ctx.font = `600 25px ${FONT_MONO}`;
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.textBaseline = "middle";
+        drawTabularText(formatTimecode(st.currentFrames), tcX + tcW - 22, headCenterY + 1, 16.5, "right");
+
+        // FPS micro-pill left of timecode
+        const fpsW = 92;
+        const fpsX = tcX - fpsW - 14;
+        roundRectPath(fpsX, headCenterY - 17, fpsW, 34, 8);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+        ctx.font = `600 14px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("24 FPS", fpsX + fpsW / 2, headCenterY + 1);
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, RULER_Y);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, RULER_Y);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. PRECISION RULER STRIP
+        ctx.fillStyle = "#ECEAE3";
+        ctx.fillRect(MOD_X + PAD_X, RULER_Y + 1, MOD_W - PAD_X * 2, RULER_H - 1);
+
+        // Gutter corner box in ruler
+        ctx.fillStyle = C_STONE;
+        ctx.fillRect(MOD_X + PAD_X, RULER_Y + 1, GUTTER_W, RULER_H - 1);
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("00:04", MOD_X + PAD_X + GUTTER_W / 2, RULER_Y + RULER_H / 2 + 1);
+
+        // Vertical divider between gutter and track ruler
+        ctx.beginPath();
+        ctx.moveTo(TRACK_X, RULER_Y);
+        ctx.lineTo(TRACK_X, BAY_Y + BAY_H);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Ruler ticks (every 13px minor, 65px medium, 130px major)
+        const rulerBottom = RULER_Y + RULER_H;
+        const tickCount = Math.floor(TRACK_W / 13);
+        ctx.font = `500 13px ${FONT_MONO}`;
+        ctx.textBaseline = "top";
+        for (let i = 0; i <= tickCount; i++) {
+          const tx = TRACK_X + i * 13;
+          const isMajor = i % 10 === 0;
+          const isMed = i % 5 === 0 && !isMajor;
+          const th = isMajor ? 22 : (isMed ? 14 : 8);
+
+          ctx.beginPath();
+          ctx.moveTo(tx, rulerBottom - th);
+          ctx.lineTo(tx, rulerBottom);
+          ctx.lineWidth = isMajor ? 1.8 : 1.2;
+          ctx.strokeStyle = isMajor ? C_CHARCOAL : C_SLATE_DIM;
+          ctx.stroke();
+
+          if (isMajor && tx < TRACK_X + TRACK_W - 44) {
+            const secMark = 8 + i / 10;
+            const sStr = secMark < 10 ? "0" + secMark : "" + secMark;
+            ctx.fillStyle = C_SLATE;
+            ctx.textAlign = "left";
+            ctx.fillText(`04:${sStr}`, tx + 6, RULER_Y + 14);
+          }
+        }
+
+        // Ruler bottom hairline
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, BAY_Y);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, BAY_Y);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // 5. MAIN TIMELINE TRACK BAY
+        ctx.fillStyle = C_STONE;
+        ctx.fillRect(MOD_X + PAD_X, BAY_Y + 1, MOD_W - PAD_X * 2, BAY_H - 1);
+
+        // Subtle vertical calibration lines across bay (aligned to major ticks)
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "#DCD9D0";
+        for (let i = 10; i < tickCount; i += 10) {
+          const gx = TRACK_X + i * 13;
+          ctx.beginPath();
+          ctx.moveTo(gx, BAY_Y + 1);
+          ctx.lineTo(gx, BAY_Y + BAY_H - 1);
+          ctx.stroke();
+        }
+
+        // Track Gutter Labels (V1 & A1)
+        ctx.fillStyle = "#ECEAE3";
+        ctx.fillRect(MOD_X + PAD_X, BAY_Y + 1, GUTTER_W - 1, BAY_H - 1);
+
+        // V1 gutter badge
+        const gCenterX = MOD_X + PAD_X + GUTTER_W / 2;
+        roundRectPath(gCenterX - 24, V1_Y + V1_H / 2 - 20, 48, 40, 8);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+        ctx.font = `700 16px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("V1", gCenterX, V1_Y + V1_H / 2 + 1);
+
+        // A1 gutter badge
+        roundRectPath(gCenterX - 24, A1_Y + A1_H / 2 - 18, 48, 36, 8);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = C_SLATE;
+        ctx.stroke();
+        ctx.font = `600 15px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("A1", gCenterX, A1_Y + A1_H / 2 + 1);
+
+        // Horizontal separator between V1 and A1
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, V1_Y + V1_H + 9);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, V1_Y + V1_H + 9);
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Exposed Ripple Gap Indicator (visible when Clip A trimmed and Clip B hasn't closed yet)
+        const gapW = st.clipBX - st.clipAW;
+        if (gapW > 3) {
+          const gapX = TRACK_X + st.clipAW;
+
+          // Unified V1 + A1 recessed hatch
+          const drawGapHatch = (gy, gh) => {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(gapX + 2, gy + 2, gapW - 4, gh - 4);
+            ctx.clip();
+            ctx.fillStyle = C_STONE_DEEP;
+            ctx.fillRect(gapX + 2, gy + 2, gapW - 4, gh - 4);
+            ctx.strokeStyle = "#C4C1B6";
+            ctx.lineWidth = 1.5;
+            for (let hx = gapX - gh; hx < gapX + gapW + gh; hx += 18) {
+              ctx.beginPath();
+              ctx.moveTo(hx, gy + gh);
+              ctx.lineTo(hx + gh, gy);
+              ctx.stroke();
+            }
+            ctx.restore();
+          };
+
+          drawGapHatch(V1_Y, V1_H);
+          drawGapHatch(A1_Y, A1_H);
+
+          // Center gap dimension pill if gap wide enough
+          if (gapW > 110) {
+            const gMidX = gapX + gapW / 2;
+            const gMidY = V1_Y + V1_H / 2;
+            roundRectPath(gMidX - 44, gMidY - 15, 88, 30, 15);
+            ctx.fillStyle = C_ALABASTER;
+            ctx.fill();
+            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = st.rippleActive > 0.2 ? C_COBALT : C_SLATE;
+            ctx.stroke();
+
+            ctx.font = `600 13px ${FONT_MONO}`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillStyle = st.rippleActive > 0.2 ? C_COBALT : C_SLATE;
+            ctx.fillText("GAP", gMidX, gMidY + 1);
+          }
+        }
+
+        // Helper to draw a V1 video clip + synced A1 audio clip
+        function drawClipPair(clipId, relX, width, title, meta, isTrimTarget) {
+          const x = TRACK_X + relX;
+          const r = 10;
+
+          // --- V1 VIDEO CLIP ---
+          ctx.save();
+          roundRectPath(x + 1.5, V1_Y, width - 3, V1_H, r);
+          ctx.fillStyle = clipId === 1 ? C_ALABASTER : C_PAPER;
+          ctx.fill();
+          ctx.clip();
+
+          // Top header strip inside clip
+          ctx.fillStyle = clipId === 1 ? "#ECEAE3" : "#F1EFE9";
+          ctx.fillRect(x, V1_Y, width, 40);
+
+          // Minimal film-frame sprocket strip along bottom of V1 clip
+          ctx.fillStyle = "#E6E4DC";
+          ctx.fillRect(x, V1_Y + V1_H - 22, width, 22);
+          ctx.fillStyle = "#CFCBC0";
+          for (let sx = x + 18; sx < x + width - 14; sx += 26) {
+            ctx.fillRect(sx, V1_Y + V1_H - 15, 12, 8);
+          }
+
+          // Subtle thumbnail frame dividers inside V1 clip
+          ctx.strokeStyle = "#E1DFD7";
+          ctx.lineWidth = 1.2;
+          for (let fx = x + 140; fx < x + width - 20; fx += 140) {
+            ctx.beginPath();
+            ctx.moveTo(fx, V1_Y + 40);
+            ctx.lineTo(fx, V1_Y + V1_H - 22);
+            ctx.stroke();
+          }
+
+          // Clip title & metadata
+          ctx.font = `700 16px ${FONT_SANS}`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = C_CHARCOAL;
+          ctx.fillText(title, x + 22, V1_Y + 21);
+
+          if (width > 300) {
+            ctx.font = `500 14px ${FONT_MONO}`;
+            ctx.fillStyle = C_SLATE;
+            ctx.fillText(meta, x + 22, V1_Y + 66);
+          }
+
+          // Tactile Trim Handle on right edge of Clip A
+          if (isTrimTarget) {
+            const handleW = 24 + st.trimPress * 4;
+            const hx = x + width - 1.5 - handleW;
+            ctx.fillStyle = st.trimActive > 0.1 ? C_VERMILION : C_STONE;
+            if (st.trimActive > 0.01 && st.trimActive < 1) {
+              ctx.fillStyle = C_STONE;
+              ctx.fillRect(hx, V1_Y, handleW, V1_H);
+              ctx.globalAlpha = st.trimActive;
+              ctx.fillStyle = C_VERMILION;
+              ctx.fillRect(hx, V1_Y, handleW, V1_H);
+              ctx.globalAlpha = 1;
+            } else {
+              ctx.fillRect(hx, V1_Y, handleW, V1_H);
+            }
+
+            // Left separator line of trim handle
+            ctx.beginPath();
+            ctx.moveTo(hx, V1_Y);
+            ctx.lineTo(hx, V1_Y + V1_H);
+            ctx.lineWidth = 1.8;
+            ctx.strokeStyle = st.trimActive > 0.4 ? C_CHARCOAL : C_HAIRLINE;
+            ctx.stroke();
+
+            // 3 machined vertical knurling lines on the handle
+            const gripMidX = hx + handleW / 2;
+            const gripMidY = V1_Y + V1_H / 2;
+            ctx.lineWidth = 2;
+            ctx.lineCap = "round";
+            ctx.strokeStyle = st.trimActive > 0.4 ? C_ALABASTER : C_SLATE;
+            for (let k = -1; k <= 1; k++) {
+              ctx.beginPath();
+              ctx.moveTo(gripMidX + k * 4.5, gripMidY - 22);
+              ctx.lineTo(gripMidX + k * 4.5, gripMidY + 22);
+              ctx.stroke();
+            }
+          }
+          ctx.restore();
+
+          // Crisp outer border of V1 clip
+          roundRectPath(x + 1.5, V1_Y, width - 3, V1_H, r);
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = isTrimTarget && st.trimActive > 0.4 ? C_VERMILION : C_CHARCOAL;
+          ctx.stroke();
+
+          // --- A1 SYNCED AUDIO CLIP ---
+          ctx.save();
+          roundRectPath(x + 1.5, A1_Y, width - 3, A1_H, 8);
+          ctx.fillStyle = clipId === 1 ? "#ECEAE3" : "#F3F1EB";
+          ctx.fill();
+          ctx.clip();
+
+          // Centerline of audio track
+          const aMidY = A1_Y + A1_H / 2;
+          ctx.beginPath();
+          ctx.moveTo(x, aMidY);
+          ctx.lineTo(x + width, aMidY);
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = C_HAIRLINE;
+          ctx.stroke();
+
+          // Deterministic waveform bars (anchored to clip's own start so they trim cleanly!)
+          const barPitch = 9;
+          const barW = 4;
+          const maxAmp = (A1_H - 24) / 2;
+          const maxBars = Math.floor((CLIP_A_INIT_W + 40) / barPitch);
+          for (let b = 2; b < maxBars; b++) {
+            const bx = x + b * barPitch;
+            if (bx > x + width - 10) break;
+            const amp = sampleWave(clipId, b) * maxAmp;
+            ctx.fillStyle = clipId === 1 ? "#4B4A46" : "#6E6D68";
+            ctx.fillRect(bx, aMidY - amp, barW, amp * 2);
+          }
+          ctx.restore();
+
+          // Crisp outer border of A1 clip
+          roundRectPath(x + 1.5, A1_Y, width - 3, A1_H, 8);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = C_SLATE;
+          ctx.stroke();
+        }
+
+        // Draw Clip A & Clip B
+        drawClipPair(1, 0, st.clipAW, "CLIP 01", "A-ROLL · 4K 24P", true);
+        drawClipPair(2, st.clipBX, CLIP_B_W, "CLIP 02", "B-ROLL · 4K 24P", false);
+
+        // 6. MAGNETIC SNAP & SPLICE GUIDE LINE (Cobalt Precision #2563EB)
+        const guideAlpha = Math.max(st.snapFlash, st.spliceFlash);
+        if (guideAlpha > 0.01) {
+          const guideX = TRACK_X + (st.spliceFlash > st.snapFlash ? st.clipAW : CLIP_A_INIT_W);
+          ctx.save();
+          ctx.globalAlpha = guideAlpha;
+          ctx.strokeStyle = C_COBALT;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(guideX, RULER_Y + 6);
+          ctx.lineTo(guideX, BAY_Y + BAY_H - 6);
+          ctx.stroke();
+
+          // Crisp top & bottom magnetic snap diamonds
+          const drawDiamond = (dx, dy, s) => {
+            ctx.beginPath();
+            ctx.moveTo(dx, dy - s);
+            ctx.lineTo(dx + s, dy);
+            ctx.lineTo(dx, dy + s);
+            ctx.lineTo(dx - s, dy);
+            ctx.closePath();
+            ctx.fillStyle = C_COBALT;
+            ctx.fill();
+          };
+          drawDiamond(guideX, V1_Y, 8);
+          drawDiamond(guideX, A1_Y + A1_H, 8);
+          ctx.restore();
+        }
+
+        // 7. PLAYHEAD NEEDLE & MACHINED CAP (Signal Vermilion #E63B2E)
+        const phX = TRACK_X + st.playheadX;
+        ctx.save();
+
+        // Vertical needle
+        ctx.beginPath();
+        ctx.moveTo(phX, RULER_Y + 26);
+        ctx.lineTo(phX, BAY_Y + BAY_H);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_VERMILION;
+        ctx.stroke();
+
+        // Machined studio playhead shield cap
+        const capW = 28;
+        const capH = 26;
+        const capTop = RULER_Y + 4;
+        ctx.beginPath();
+        ctx.moveTo(phX - capW / 2 + 4, capTop);
+        ctx.lineTo(phX + capW / 2 - 4, capTop);
+        ctx.quadraticCurveTo(phX + capW / 2, capTop, phX + capW / 2, capTop + 4);
+        ctx.lineTo(phX + capW / 2, capTop + 14);
+        ctx.lineTo(phX, capTop + capH);
+        ctx.lineTo(phX - capW / 2, capTop + 14);
+        ctx.lineTo(phX - capW / 2, capTop + 4);
+        ctx.quadraticCurveTo(phX - capW / 2, capTop, phX - capW / 2 + 4, capTop);
+        ctx.closePath();
+        ctx.fillStyle = C_VERMILION;
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Precision white center slit on playhead cap
+        ctx.beginPath();
+        ctx.moveTo(phX, capTop + 6);
+        ctx.lineTo(phX, capTop + 15);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_ALABASTER;
+        ctx.stroke();
+        ctx.restore();
+
+        // 8. LIVE TRIM DELTA CALLOUT PILL (Origin-aware left of trim handle, zero ruler overlap)
+        if (st.deltaPillAlpha > 0.01) {
+          const handleW = 24 + st.trimPress * 4;
+          const pillW = 118;
+          const pillH = 38;
+          const pillX = phX - handleW - pillW - 18 + (1 - st.deltaPillAlpha) * 8;
+          const pillY = V1_Y + V1_H / 2 - pillH / 2;
+
+          ctx.save();
+          ctx.globalAlpha = st.deltaPillAlpha;
+          roundRectPath(pillX, pillY, pillW, pillH, 10);
+          ctx.fillStyle = C_CHARCOAL;
+          ctx.fill();
+
+          // Small pointer triangle pointing right toward the active trim handle
+          ctx.beginPath();
+          ctx.moveTo(pillX + pillW - 1, pillY + pillH / 2 - 6);
+          ctx.lineTo(pillX + pillW - 1, pillY + pillH / 2 + 6);
+          ctx.lineTo(pillX + pillW + 7, pillY + pillH / 2);
+          ctx.closePath();
+          ctx.fill();
+
+          const absF = Math.abs(st.deltaFrames);
+          const dSec = Math.floor(absF / 24);
+          const dFrm = absF % 24;
+          const dStr = `-${dSec < 10 ? "0" + dSec : dSec}:${dFrm < 10 ? "0" + dFrm : dFrm}`;
+          ctx.font = `600 16px ${FONT_MONO}`;
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = C_ALABASTER;
+          drawTabularText(dStr, pillX + pillW / 2, pillY + pillH / 2 + 1, 11.0, "center");
+          ctx.restore();
+        }
+
+        // 9. FOOTER HARDWARE BAR
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, FOOTER_Y);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, FOOTER_Y);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        const footY = FOOTER_Y + FOOTER_H / 2;
+
+        // Left: IN / OUT tabular readouts with crisp breathing pitch
+        ctx.font = `600 14px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("IN", MOD_X + PAD_X + 4, footY);
+        ctx.fillStyle = C_CHARCOAL;
+        drawTabularText("00:04:08:00", MOD_X + PAD_X + 38, footY, 10.8, "left");
+
+        ctx.fillStyle = C_SLATE;
+        ctx.textAlign = "left";
+        ctx.fillText("OUT", MOD_X + PAD_X + 202, footY);
+        ctx.fillStyle = st.trimActive > 0.3 ? C_VERMILION : C_CHARCOAL;
+        drawTabularText(formatTimecode(st.outFrames), MOD_X + PAD_X + 246, footY, 10.8, "left");
+
+        // Right: Deterministic stereo monitor dot bar (subtle hardware idle pulse)
+        const meterRight = MOD_X + MOD_W - PAD_X;
+        const dotCount = 12;
+        const levelL = 0.55 + 0.35 * Math.sin(phase * 3) * Math.cos(phase * 2 + 0.4);
+        const levelR = 0.52 + 0.35 * Math.cos(phase * 3 - 0.5) * Math.sin(phase * 2 + 0.9);
+
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("L", meterRight - dotCount * 14 - 12, footY - 8);
+        ctx.fillText("R", meterRight - dotCount * 14 - 12, footY + 10);
+
+        for (let d = 0; d < dotCount; d++) {
+          const thresh = (d + 1) / dotCount;
+          const dx = meterRight - (dotCount - d) * 14 + 4;
+          const onColor = d >= 10 ? C_VERMILION : (d >= 8 ? C_COBALT : C_CHARCOAL);
+
+          ctx.fillStyle = levelL >= thresh ? onColor : "#DCD9D0";
+          ctx.fillRect(dx, footY - 12, 9, 7);
+
+          ctx.fillStyle = levelR >= thresh ? onColor : "#DCD9D0";
+          ctx.fillRect(dx, footY + 5, 9, 7);
+        }
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Camera Focus Peaking & Exposure Dial Bar</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Ruler face & highlight wells
+      const C_STONE      = "#E5E3DC"; // Recessed bays & wells
+      const C_STONE_DEEP = "#D4D1C7"; // Subtle borders
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, ticks & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Minor ticks
+      const C_VERMILION  = "#E63B2E"; // Center focus datum needle
+      const C_COBALT     = "#2563EB"; // Focus peaking lock & DOF bracket
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered horizontal lens/camera control bar in 2560x1440 with generous safe margins
+      const MOD_W = 1580;
+      const MOD_H = 348;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 490
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 546
+      const MOD_R = 38;
+      const PAD_X = 40;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Focus barrel major distance stations (uniformly spaced in lens-rotation units 0..10)
+      const FOCUS_STATIONS = [
+        { pos: 0,  lbl: "0.4m", val: 0.40 },
+        { pos: 1,  lbl: "0.6m", val: 0.60 },
+        { pos: 2,  lbl: "0.8m", val: 0.80 },
+        { pos: 3,  lbl: "1.0m", val: 1.00 },
+        { pos: 4,  lbl: "1.2m", val: 1.20 },
+        { pos: 5,  lbl: "1.6m", val: 1.60 },
+        { pos: 6,  lbl: "2.0m", val: 2.00 },
+        { pos: 7,  lbl: "2.5m", val: 2.50 },
+        { pos: 8,  lbl: "3.5m", val: 3.50 },
+        { pos: 9,  lbl: "5.0m", val: 5.00 },
+        { pos: 10, lbl: "∞",    val: 9.99 }
+      ];
+
+      function posToMeters(pos) {
+        const clamped = Math.max(0, Math.min(9.99, pos));
+        const i0 = Math.floor(clamped);
+        const i1 = Math.min(FOCUS_STATIONS.length - 1, i0 + 1);
+        const f = clamped - i0;
+        return lerp(FOCUS_STATIONS[i0].val, FOCUS_STATIONS[i1].val, f);
+      }
+
+      function computeState(sec) {
+        // Focus barrel position: starts at pos = 2.0 (0.80m), pulls to pos = 7.0 (2.50m)
+        let focusPos = 2.0;
+        let isPulling = 0;
+
+        if (sec >= 0.55 && sec < 3.20) {
+          const u = easeOutStrong(seg(sec, 0.55, 3.05));
+          focusPos = lerp(2.0, 7.0, u);
+          isPulling = Math.sin(seg(sec, 0.55, 3.05) * Math.PI);
+        } else if (sec >= 3.20 && sec < 6.60) {
+          focusPos = 7.0;
+        } else if (sec >= 6.60 && sec < 9.55) {
+          const u = easeInOutStrong(seg(sec, 6.60, 9.45));
+          focusPos = lerp(7.0, 2.0, u);
+          isPulling = Math.sin(seg(sec, 6.60, 9.45) * Math.PI);
+        }
+
+        // PEAKING / LOCK pill latches once rack focus lands (3.00s -> 6.55s)
+        const peakLock = easeOutStrong(seg(sec, 3.02, 3.24)) * (1 - easeOutStrong(seg(sec, 6.45, 6.72)));
+        const peakPress = Math.sin(seg(sec, 2.96, 3.20) * Math.PI) + Math.sin(seg(sec, 6.40, 6.64) * Math.PI);
+
+        // Stepped aperture transitions: f/2.8 (0) -> f/2.0 (1) -> f/1.8 (2) -> back to f/2.8 (0)
+        // Smooth continuous DOF factor (0 = f/2.8 wider DOF, 1 = f/1.8 shallower DOF)
+        let fStopStr = "f/2.8";
+        let dofShallow = 0;
+        let apFlash = 0;
+
+        if (sec >= 3.65 && sec < 4.45) {
+          fStopStr = "f/2.0";
+          dofShallow = lerp(0.0, 0.55, easeOutStrong(seg(sec, 3.65, 4.10)));
+          apFlash = Math.sin(seg(sec, 3.65, 4.05) * Math.PI);
+        } else if (sec >= 4.45 && sec < 7.20) {
+          fStopStr = "f/1.8";
+          dofShallow = lerp(0.55, 1.0, easeOutStrong(seg(sec, 4.45, 4.90)));
+          apFlash = Math.sin(seg(sec, 4.45, 4.85) * Math.PI);
+        } else if (sec >= 7.20 && sec < 8.05) {
+          fStopStr = "f/2.0";
+          dofShallow = lerp(1.0, 0.55, easeOutStrong(seg(sec, 7.20, 7.65)));
+          apFlash = Math.sin(seg(sec, 7.20, 7.55) * Math.PI);
+        } else if (sec >= 8.05 && sec < 8.85) {
+          fStopStr = "f/2.8";
+          dofShallow = lerp(0.55, 0.0, easeOutStrong(seg(sec, 8.05, 8.55)));
+          apFlash = Math.sin(seg(sec, 8.05, 8.40) * Math.PI);
+        }
+
+        const meters = posToMeters(focusPos);
+
+        return {
+          focusPos,
+          meters,
+          isPulling,
+          peakLock,
+          peakPress: clamp01(peakPress),
+          fStopStr,
+          dofShallow,
+          apFlash
+        };
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP ROW: LENS CONTROL + 3 EXPOSURE PARAMETER WELLS + PEAKING LOCK PILL
+        const topRowY = MOD_Y + 76;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, topRowY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.peakLock > 0.4 ? C_COBALT : (st.isPulling > 0.15 ? C_VERMILION : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("LENS CONTROL", ledX + 22, topRowY - 9);
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("35MM PRIME · T1.8", ledX + 22, topRowY + 15);
+
+        // Three centered recessed exposure wells: APERTURE | SHUTTER | ISO
+        const wellW = 196;
+        const wellH = 74;
+        const wellGap = 16;
+        const wellsStartX = MOD_X + 382;
+        const wellY = topRowY - wellH / 2;
+
+        const drawParamWell = (x, label, valStr, flashAmt) => {
+          roundRectPath(x, wellY, wellW, wellH, 14);
+          ctx.fillStyle = C_STONE;
+          ctx.fill();
+          ctx.lineWidth = flashAmt > 0.15 ? 2.4 : 1.6;
+          ctx.strokeStyle = flashAmt > 0.15 ? C_COBALT : C_HAIRLINE;
+          ctx.stroke();
+
+          ctx.font = `600 11px ${FONT_MONO}`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = flashAmt > 0.15 ? C_COBALT : C_SLATE;
+          ctx.fillText(label, x + 18, wellY + 21);
+
+          ctx.font = `600 26px ${FONT_MONO}`;
+          ctx.fillStyle = flashAmt > 0.15 ? C_COBALT : C_CHARCOAL;
+          drawTabularText(valStr, x + wellW - 18, wellY + 50, 16.5, "right");
+        };
+
+        drawParamWell(wellsStartX, "APERTURE", st.fStopStr, st.apFlash);
+        drawParamWell(wellsStartX + (wellW + wellGap), "SHUTTER", "1/48", 0);
+        drawParamWell(wellsStartX + (wellW + wellGap) * 2, "ISO", "800", 0);
+
+        // Live Focus Distance Readout Well
+        const distWellX = wellsStartX + (wellW + wellGap) * 3;
+        const distStr = st.meters.toFixed(2) + "m";
+        drawParamWell(distWellX, "FOCUS DIST", distStr, st.isPulling > 0.2 ? 0.5 : 0);
+
+        // Right-aligned PEAKING / LOCK Tactile Pill Button
+        const pkW = 190;
+        const pkH = 62;
+        const pkX = MOD_X + MOD_W - PAD_X - pkW;
+        const pkY = topRowY - pkH / 2;
+
+        ctx.save();
+        const pkScale = 1 - st.peakPress * 0.06;
+        ctx.translate(pkX + pkW / 2, pkY + pkH / 2 + st.peakPress * 2);
+        ctx.scale(pkScale, pkScale);
+        ctx.translate(-(pkX + pkW / 2), -(pkY + pkH / 2));
+
+        roundRectPath(pkX, pkY, pkW, pkH, 18);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        if (st.peakLock > 0.01) {
+          ctx.globalAlpha = st.peakLock;
+          ctx.fillStyle = C_COBALT;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = st.peakLock > 0.5 ? C_CHARCOAL : C_HAIRLINE;
+        ctx.stroke();
+
+        // Peaking LED dot
+        ctx.beginPath();
+        ctx.arc(pkX + 26, topRowY, 6, 0, TWO_PI);
+        ctx.fillStyle = st.peakLock > 0.5 ? C_ALABASTER : C_SLATE_DIM;
+        ctx.fill();
+
+        ctx.font = `700 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.peakLock > 0.5 ? C_ALABASTER : C_SLATE;
+        ctx.fillText(st.peakLock > 0.5 ? "PEAK LOCK" : "PEAKING", pkX + 44, topRowY + 1);
+        ctx.restore();
+
+        // Horizontal divider rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 142);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 142);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. BOTTOM SCROLLING FOCUS BARREL RULER BAY
+        const bayX = MOD_X + PAD_X;
+        const bayY = MOD_Y + 168;
+        const bayW = MOD_W - PAD_X * 2; // 1500
+        const bayH = 136;
+        const bayMidX = bayX + bayW / 2;
+
+        roundRectPath(bayX, bayY, bayW, bayH, 20);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Clip inside focus ruler bay
+        ctx.save();
+        roundRectPath(bayX + 1, bayY + 1, bayW - 2, bayH - 2, 19);
+        ctx.clip();
+
+        // Dynamic Cobalt Depth-of-Field (DOF) zone band around center datum (narrows as aperture opens to f/1.8!)
+        const dofHalfW = lerp(138, 56, st.dofShallow);
+        ctx.fillStyle = "rgba(37, 99, 235, 0.10)";
+        ctx.fillRect(bayMidX - dofHalfW, bayY, dofHalfW * 2, bayH);
+
+        // Crisp Cobalt DOF bracket edges
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = C_COBALT;
+        for (const side of [-1, 1]) {
+          const ex = bayMidX + side * dofHalfW;
+          ctx.beginPath();
+          ctx.moveTo(ex, bayY + 14);
+          ctx.lineTo(ex, bayY + bayH - 14);
+          ctx.stroke();
+        }
+
+        // Scrolling Leica-style distance scale (220px per major station)
+        const PX_PER_UNIT = 220;
+        const SUB_TICKS = 10;
+        const scaleBottom = bayY + bayH - 18;
+
+        ctx.font = `600 18px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+
+        for (let u = -2; u <= 12; u++) {
+          for (let sub = 0; sub < SUB_TICKS; sub++) {
+            const worldPos = u + sub / SUB_TICKS;
+            const x = bayMidX + (worldPos - st.focusPos) * PX_PER_UNIT;
+            if (x < bayX - 40 || x > bayX + bayW + 40) continue;
+
+            const isMajor = sub === 0 && u >= 0 && u <= 10;
+            const isMid = sub === 5;
+            const th = isMajor ? 42 : (isMid ? 26 : 14);
+
+            ctx.beginPath();
+            ctx.moveTo(x, scaleBottom - th);
+            ctx.lineTo(x, scaleBottom);
+            ctx.lineWidth = isMajor ? 2.8 : (isMid ? 1.8 : 1.3);
+            ctx.strokeStyle = isMajor ? C_CHARCOAL : (isMid ? C_SLATE : C_SLATE_DIM);
+            ctx.stroke();
+
+            if (isMajor) {
+              const stObj = FOCUS_STATIONS[u];
+              const nearCenter = Math.abs(worldPos - st.focusPos) < 0.25;
+              ctx.fillStyle = nearCenter ? C_VERMILION : C_CHARCOAL;
+              ctx.fillText(stObj.lbl, x, bayY + 26);
+            }
+          }
+        }
+
+        // Subtle left & right internal edge fade masks (stays strictly inside paper bay!)
+        const fadeW = 120;
+        const leftGrad = ctx.createLinearGradient(bayX, 0, bayX + fadeW, 0);
+        leftGrad.addColorStop(0, C_PAPER);
+        leftGrad.addColorStop(1, "rgba(250, 249, 245, 0)");
+        ctx.fillStyle = leftGrad;
+        ctx.fillRect(bayX, bayY, fadeW, bayH);
+
+        const rightGrad = ctx.createLinearGradient(bayX + bayW - fadeW, 0, bayX + bayW, 0);
+        rightGrad.addColorStop(0, "rgba(250, 249, 245, 0)");
+        rightGrad.addColorStop(1, C_PAPER);
+        ctx.fillStyle = rightGrad;
+        ctx.fillRect(bayX + bayW - fadeW, bayY, fadeW, bayH);
+
+        // Fixed Center Signal Vermilion Focus Datum Needle (cleanly below distance text so zero overlap!)
+        ctx.beginPath();
+        ctx.moveTo(bayMidX, bayY + 54);
+        ctx.lineTo(bayMidX, bayY + bayH - 12);
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = C_VERMILION;
+        ctx.stroke();
+
+        // Top & bottom Vermilion machined datum triangles
+        ctx.fillStyle = C_VERMILION;
+        ctx.beginPath();
+        ctx.moveTo(bayMidX - 10, bayY);
+        ctx.lineTo(bayMidX + 10, bayY);
+        ctx.lineTo(bayMidX, bayY + 14);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(bayMidX - 10, bayY + bayH);
+        ctx.lineTo(bayMidX + 10, bayY + bayH);
+        ctx.lineTo(bayMidX, bayY + bayH - 14);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.restore(); // end ruler bay clip
+
+        // Subtle "DOF" micro-label tucked cleanly inside left bracket edge (fits even at f/1.8)
+        ctx.font = `600 11px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_COBALT;
+        ctx.fillText("DOF", bayMidX - dofHalfW + 10, bayY + 18);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Transformer Context & Token Stream Lower-Third HUD</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Precision Lab Telemetry & Industrial Instrumentation
+      const C_BG = "#000000";
+      const C_CHALK = "#ECECE6";
+      const C_PEWTER = "#8A9094";
+      const C_GRAPHITE = "#3A3F45";
+      const C_GRAPHITE_DIM = "#202428";
+      const C_ORANGE = "#FF5C1A";
+      const C_SAGE = "#5FA896";
+
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 12.0; // 24 tokens * 0.5s exact seamless loop
+
+      // Lower-third broadcast geometry (top ~64% remains 100% clean #000000)
+      const SAFE_L = 160;
+      const SAFE_R = LOGICAL_W - 160; // 2400
+      const TOTAL_W = SAFE_R - SAFE_L; // 2240
+
+      const BELT_TOP = 1054;
+      const BELT_H = 102;
+      const BELT_BOT = BELT_TOP + BELT_H; // 1156
+      const FOOTER_Y = 1236;
+
+      // 24-token cyclic stream geometry
+      const NUM_TOKENS = 24;
+      const TOK_W = 144;
+      const TOK_GAP = 16;
+      const PITCH = TOK_W + TOK_GAP;     // 160px
+      const CYCLE_W = NUM_TOKENS * PITCH; // 3840px exact period
+      const GATE_CX = 2040;              // Active inference gate center X
+
+      // Deterministic token metadata (zero Math.random, evergreen technical IDs)
+      const TOKENS = [];
+      for (let i = 0; i < NUM_TOKENS; i++) {
+        const prob = 0.72 + 0.25 * (0.5 + 0.5 * Math.sin(i * 1.37 + 0.4));
+        const embVal = 0.35 + 0.60 * (0.5 + 0.5 * Math.cos(i * 0.91 - 0.6));
+        const attnTargets = [
+          { back: 2 + (i % 2), weight: 0.84 + 0.12 * Math.sin(i * 0.8) },
+          { back: 5 + (i % 3), weight: 0.52 + 0.14 * Math.cos(i * 1.1) },
+          { back: 9 + (i % 3), weight: 0.28 + 0.12 * Math.sin(i * 1.7) }
+        ];
+        TOKENS.push({
+          id: `T-${String(i + 1).padStart(3, "0")}`,
+          vec: `0x${((i * 37 + 163) % 255).toString(16).toUpperCase().padStart(2, "0")}`,
+          prob,
+          embVal,
+          attnTargets
+        });
+      }
+
+      const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const easeOutQuart = (t) => 1 - Math.pow(1 - clamp01(t), 4);
+      const easeInOutQuart = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
+      };
+
+      function drawCornerBrackets(x, y, w, h, len, color, lw) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+        ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+        ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+        ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+        ctx.stroke();
+      }
+
+      function drawTabularText(text, x, y, charStep, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * charStep;
+        else if (align === "center") startX = x - ((len - 1) * charStep) / 2;
+
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * charStep, y);
+        }
+      }
+
+      // Draw partial quadratic Bezier curve from t0..t1 for smooth attention arc line-drawing
+      function drawBezierSubCurve(x0, y0, cx, cy, x1, y1, tStart, tEnd) {
+        if (tEnd <= tStart + 0.005) return;
+        const steps = 36;
+        ctx.beginPath();
+        for (let i = 0; i <= steps; i++) {
+          const t = tStart + (tEnd - tStart) * (i / steps);
+          const mt = 1 - t;
+          const x = mt * mt * x0 + 2 * mt * t * cx + t * t * x1;
+          const y = mt * mt * y0 + 2 * mt * t * cy + t * t * y1;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const loopPhase = (sec / LOOP_SEC) * TWO_PI;
+
+        // 24 tokens over 12.0s -> 0.5s per token step
+        const stepFloat = sec * 2.0; // 0 .. 24
+        const tokIdx = Math.floor(stepFloat) % NUM_TOKENS;
+        const u = stepFloat - Math.floor(stepFloat); // [0, 1) within 0.5s beat
+
+        // Brisk token belt shift during first 34% of beat, then crisp settled hold
+        const shiftP = u < 0.34 ? easeOutQuart(u / 0.34) : 1;
+        const scrollX = (tokIdx + shiftP) * PITCH;
+
+        // Active token index currently locked in the gate (next token after shift settles)
+        const activeIdx = (tokIdx + (u >= 0.20 ? 1 : 0)) % NUM_TOKENS;
+        const activeTok = TOKENS[activeIdx];
+
+        // Context fill oscillates smoothly around 64K..92K / 128K (100% periodic)
+        const ctxK = 76.4 + 14.2 * Math.sin(loopPhase) + 3.6 * Math.cos(loopPhase * 2);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 Background (clean Screen / Add / Luma Matte canvas)
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Overhead Transformer Attention Arcs (Staggered Line Drawing from Active Gate)
+        // Arcs draw cleanly during u = 0.28..0.82, retract cleanly 0.82..0.98
+        const baseY = BELT_TOP - 8;
+        for (let a = 0; a < activeTok.attnTargets.length; a++) {
+          const tgt = activeTok.attnTargets[a];
+          const s0 = 0.26 + a * 0.06;
+          const e0 = 0.80 + a * 0.04;
+
+          const head = u < s0 ? 0 : u < s0 + 0.24 ? easeOutQuart((u - s0) / 0.24) : 1;
+          const tail = u < e0 ? 0 : u < e0 + 0.14 ? easeInOutQuart((u - e0) / 0.14) : 1;
+
+          if (head > tail + 0.01) {
+            const targetX = GATE_CX - tgt.back * PITCH;
+            if (targetX > SAFE_L + 20) {
+              const midX = (GATE_CX + targetX) / 2;
+              const arcH = 56 + tgt.back * 11;
+              const ctrlY = baseY - arcH * 1.45;
+
+              const isPrimary = a === 0;
+              ctx.strokeStyle = isPrimary ? C_ORANGE : C_CHALK;
+              ctx.globalAlpha = isPrimary ? 0.95 : 0.48 - a * 0.10;
+              ctx.lineWidth = isPrimary ? 2.25 : 1.5;
+              drawBezierSubCurve(GATE_CX, baseY, midX, ctrlY, targetX, baseY, tail, head);
+
+              // Target anchor dot & weight badge when arc connects
+              if (head > 0.85 && tail < 0.25) {
+                ctx.fillStyle = isPrimary ? C_ORANGE : C_CHALK;
+                ctx.globalAlpha = isPrimary ? 1 : 0.7;
+                ctx.fillRect(targetX - 3, baseY - 3, 6, 6);
+
+                if (isPrimary) {
+                  const peakY = baseY - arcH * 0.725;
+                  ctx.fillStyle = C_BG;
+                  ctx.fillRect(midX - 38, peakY - 11, 76, 22);
+                  ctx.strokeStyle = C_ORANGE;
+                  ctx.lineWidth = 1;
+                  ctx.strokeRect(midX - 38, peakY - 11, 76, 22);
+                  ctx.fillStyle = C_CHALK;
+                  ctx.font = `600 12px ${FONT_MONO}`;
+                  ctx.textAlign = "center";
+                  ctx.textBaseline = "middle";
+                  ctx.fillText(`W ${tgt.weight.toFixed(2)}`, midX, peakY + 1);
+                }
+              }
+              ctx.globalAlpha = 1;
+            }
+          }
+        }
+
+        // 3. Horizontal Token Stream Belt Container
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(SAFE_L, BELT_TOP, TOTAL_W, BELT_H);
+
+        // Clipped scrolling 24-token stream
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(SAFE_L + 2, BELT_TOP + 2, TOTAL_W - 4, BELT_H - 4);
+        ctx.clip();
+
+        const normScroll = ((scrollX % CYCLE_W) + CYCLE_W) % CYCLE_W;
+
+        for (let cycle = -1; cycle <= 1; cycle++) {
+          for (let i = 0; i < NUM_TOKENS; i++) {
+            // Token (tokIdx + 1) lands at GATE_CX when shiftP = 1
+            const cx = GATE_CX + (i - 1) * PITCH - normScroll + cycle * CYCLE_W;
+            const x = cx - TOK_W / 2;
+            if (x + TOK_W < SAFE_L - 20 || x > SAFE_R + 20) continue;
+
+            const tk = TOKENS[i];
+            const distToGate = Math.abs(cx - GATE_CX);
+            const isActive = distToGate < 24;
+            const isPast = cx < GATE_CX - 24;
+
+            // Token box styling
+            const y = BELT_TOP + 12;
+            const h = BELT_H - 24;
+
+            if (isActive) {
+              ctx.fillStyle = "rgba(255, 92, 26, 0.14)";
+              ctx.fillRect(x, y, TOK_W, h);
+            }
+
+            ctx.strokeStyle = isActive ? C_ORANGE : isPast ? C_GRAPHITE : C_GRAPHITE_DIM;
+            ctx.lineWidth = isActive ? 2 : 1.25;
+            ctx.strokeRect(x, y, TOK_W, h);
+
+            // Token ID & Hex Embedding Tag
+            ctx.textBaseline = "middle";
+            ctx.fillStyle = isActive ? C_CHALK : isPast ? C_PEWTER : C_GRAPHITE;
+            ctx.font = `600 17px ${FONT_MONO}`;
+            ctx.textAlign = "left";
+            ctx.fillText(tk.id, x + 12, y + 22);
+
+            ctx.fillStyle = isActive ? C_ORANGE : C_GRAPHITE;
+            ctx.font = `500 13px ${FONT_MONO}`;
+            ctx.textAlign = "right";
+            ctx.fillText(tk.vec, x + TOK_W - 12, y + 22);
+
+            // Probability readout & micro-weight bar
+            ctx.fillStyle = isActive ? C_CHALK : C_PEWTER;
+            ctx.globalAlpha = isActive ? 0.95 : isPast ? 0.7 : 0.4;
+            ctx.font = `500 13px ${FONT_MONO}`;
+            ctx.textAlign = "left";
+            ctx.fillText(`P ${tk.prob.toFixed(2)}`, x + 12, y + 52);
+            ctx.globalAlpha = 1;
+
+            const barX = x + 74;
+            const barW = TOK_W - 86;
+            ctx.fillStyle = C_GRAPHITE_DIM;
+            ctx.fillRect(barX, y + 48, barW, 8);
+            ctx.fillStyle = isActive ? C_ORANGE : isPast ? C_PEWTER : C_GRAPHITE;
+            ctx.fillRect(barX, y + 48, barW * tk.embVal, 8);
+          }
+        }
+        ctx.restore();
+
+        // Outer optical corner brackets on token belt
+        drawCornerBrackets(SAFE_L, BELT_TOP, TOTAL_W, BELT_H, 14, C_CHALK, 1.75);
+
+        // 4. Stationary Active Inference Gate Reticle (Safety Orange at GATE_CX)
+        const gW = TOK_W + 14;
+        const gX = GATE_CX - gW / 2;
+        drawCornerBrackets(gX, BELT_TOP + 5, gW, BELT_H - 10, 14, C_ORANGE, 2.25);
+
+        // Top & bottom registration triangles on Active Gate
+        ctx.fillStyle = C_ORANGE;
+        ctx.beginPath();
+        ctx.moveTo(GATE_CX, BELT_TOP + 4);
+        ctx.lineTo(GATE_CX - 7, BELT_TOP - 8);
+        ctx.lineTo(GATE_CX + 7, BELT_TOP - 8);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(GATE_CX, BELT_BOT - 4);
+        ctx.lineTo(GATE_CX - 7, BELT_BOT + 8);
+        ctx.lineTo(GATE_CX + 7, BELT_BOT + 8);
+        ctx.closePath();
+        ctx.fill();
+
+        // 5. Bottom Context Window & Status Telemetry Bar
+        ctx.textBaseline = "middle";
+
+        // Left: CTX Badge + Label
+        const badgeW = 68;
+        const badgeH = 36;
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 1.75;
+        ctx.strokeRect(SAFE_L + 1, FOOTER_Y - badgeH / 2 + 1, badgeW - 2, badgeH - 2);
+        ctx.fillStyle = C_ORANGE;
+        ctx.fillRect(SAFE_L + 1, FOOTER_Y - badgeH / 2 + 1, 7, badgeH - 2);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillText("CTX", SAFE_L + badgeW / 2 + 3, FOOTER_Y + 1);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 20px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("TRANSFORMER TOKEN STREAM", SAFE_L + badgeW + 22, FOOTER_Y + 1);
+
+        // Center: Context Window Capacity Bar
+        const ctxBarX = 860;
+        const ctxBarW = 720;
+        const ctxBarY = FOOTER_Y - 6;
+        const ctxBarH = 12;
+
+        ctx.fillStyle = C_GRAPHITE_DIM;
+        ctx.fillRect(ctxBarX, ctxBarY, ctxBarW, ctxBarH);
+        ctx.fillStyle = C_CHALK;
+        ctx.fillRect(ctxBarX, ctxBarY, ctxBarW * (ctxK / 128), ctxBarH);
+
+        // Vernier ticks under context bar
+        for (let t = 0; t <= 8; t++) {
+          const tx = ctxBarX + (t / 8) * ctxBarW;
+          ctx.strokeStyle = t % 2 === 0 ? C_PEWTER : C_GRAPHITE;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(tx, ctxBarY + ctxBarH + 2);
+          ctx.lineTo(tx, ctxBarY + ctxBarH + (t % 2 === 0 ? 10 : 6));
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 16px ${FONT_MONO}`;
+        drawTabularText(`${ctxK.toFixed(1)}K`, ctxBarX + ctxBarW + 24, FOOTER_Y + 1, 10.2, "left");
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("/ 128K", ctxBarX + ctxBarW + 84, FOOTER_Y + 1);
+
+        // Right: Status Nominal Telemetry
+        ctx.fillStyle = C_SAGE;
+        ctx.fillRect(SAFE_R - 186, FOOTER_Y - 5, 10, 10);
+        ctx.font = `600 16px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("INFERENCE ACTIVE", SAFE_R, FOOTER_Y + 1);
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.fillText(`GATE ${activeTok.id}  ·`, SAFE_R - 204, FOOTER_Y + 1);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

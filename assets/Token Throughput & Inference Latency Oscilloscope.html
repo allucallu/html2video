@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Token Throughput & Inference Latency Oscilloscope</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Precision Lab Telemetry & Industrial Instrumentation
+      const C_BG = "#000000";
+      const C_CHALK = "#ECECE6";
+      const C_PEWTER = "#8A9094";
+      const C_GRAPHITE = "#3A3F45";
+      const C_GRAPHITE_DIM = "#202428";
+      const C_ORANGE = "#FF5C1A";
+      const C_SAGE = "#5FA896";
+
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const FONT_SANS = '"Inter", "Helvetica Neue", Helvetica, Arial, sans-serif';
+
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 12.0; // Exact periodic harmonic loop
+
+      // Strict Broadcast Safe Margin Layout (160px all around -> x: 160..2400, y: 160..1280)
+      const SAFE_L = 160;
+      const SAFE_R = LOGICAL_W - 160; // 2400
+      const HEADER_Y = 186;
+      const TOP_RULE_Y = 224;
+
+      // Dual Oscilloscope Bay (Left)
+      const SCOPE_L = 236; // Room for Y-axis vernier labels on left
+      const SCOPE_R = 1852;
+      const SCOPE_W = SCOPE_R - SCOPE_L; // 1616
+
+      const CH1_TOP = 264;
+      const CH1_H = 446;
+      const CH1_BOT = CH1_TOP + CH1_H; // 710
+
+      const CH2_TOP = 768;
+      const CH2_H = 446;
+      const CH2_BOT = CH2_TOP + CH2_H; // 1214
+
+      const TIMEBASE_Y = 1252;
+
+      // Right Telemetry Readout Column
+      const PANEL_L = 1904;
+      const PANEL_R = SAFE_R; // 2400
+      const PANEL_W = PANEL_R - PANEL_L; // 496
+
+      // Pure deterministic integer-harmonic waveform functions (exact period = 2*PI)
+      function sampleThroughput(phase) {
+        // Range ~ 108 .. 184 TOK/S, mean ~ 146
+        const v =
+          146 +
+          18.5 * Math.sin(phase * 2) +
+          11.2 * Math.cos(phase * 3 + 0.7) +
+          6.8 * Math.sin(phase * 5 - 0.4) +
+          4.1 * Math.cos(phase * 9 + 1.1) +
+          2.2 * Math.sin(phase * 13 + 0.2);
+        return Math.max(85, Math.min(196, v));
+      }
+
+      function sampleLatency(phase) {
+        // Range ~ 11 .. 36 MS with sharp realistic inference spikes
+        const base =
+          16.5 +
+          4.2 * Math.sin(phase * 2 + 1.2) +
+          3.4 * Math.cos(phase * 4 - 0.5) +
+          2.1 * Math.sin(phase * 7 + 0.8);
+        // Periodic sharp inference spikes (raised cosine power -> 100% periodic!)
+        const spike1 = 12.5 * Math.pow(Math.max(0, Math.sin(phase * 2 - 0.6)), 10);
+        const spike2 = 9.0 * Math.pow(Math.max(0, Math.cos(phase * 3 + 0.9)), 12);
+        return Math.max(4, Math.min(38.5, base + spike1 + spike2));
+      }
+
+      function drawTabularText(text, x, y, charStep, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * charStep;
+        else if (align === "center") startX = x - ((len - 1) * charStep) / 2;
+
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * charStep, y);
+        }
+      }
+
+      // Draw crisp optical corner brackets around an instrumentation frame
+      function drawCornerBrackets(x, y, w, h, len, color, lw) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        // Top-left
+        ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+        // Top-right
+        ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+        // Bottom-left
+        ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+        // Bottom-right
+        ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+        ctx.stroke();
+      }
+
+      // Draw fine calibration crosshair "+"
+      function drawCrosshair(cx, cy, arm, color, lw) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(cx - arm, cy); ctx.lineTo(cx + arm, cy);
+        ctx.moveTo(cx, cy - arm); ctx.lineTo(cx, cy + arm);
+        ctx.stroke();
+      }
+
+      function drawScopeGraticule(topY, h, yLabels, chTag, chTitle, accentColor) {
+        // Subtle outer hairline box
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(SCOPE_L, topY, SCOPE_W, h);
+
+        // Horizontal divisions (4 intervals = 5 lines)
+        const rows = yLabels.length - 1;
+        for (let r = 0; r <= rows; r++) {
+          const y = topY + (r / rows) * h;
+          ctx.strokeStyle = r === 0 || r === rows ? C_GRAPHITE : C_GRAPHITE_DIM;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(SCOPE_L, y);
+          ctx.lineTo(SCOPE_R, y);
+          ctx.stroke();
+
+          // Left vernier tick
+          ctx.strokeStyle = C_GRAPHITE;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(SCOPE_L - 8, y);
+          ctx.lineTo(SCOPE_L, y);
+          ctx.stroke();
+
+          // Y-axis tabular label
+          ctx.fillStyle = C_PEWTER;
+          ctx.font = `500 15px ${FONT_MONO}`;
+          ctx.textBaseline = "middle";
+          drawTabularText(yLabels[r], SCOPE_L - 18, y + 1, 9.5, "right");
+        }
+
+        // Vertical divisions (12 intervals) + calibration crosshairs at major intersections
+        const cols = 12;
+        for (let c = 1; c < cols; c++) {
+          const x = SCOPE_L + (c / cols) * SCOPE_W;
+          const isMajor = c % 3 === 0;
+          ctx.strokeStyle = C_GRAPHITE_DIM;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, topY);
+          ctx.lineTo(x, topY + h);
+          ctx.stroke();
+
+          if (isMajor) {
+            for (let r = 1; r < rows; r++) {
+              const y = topY + (r / rows) * h;
+              drawCrosshair(x, y, 4.5, C_GRAPHITE, 1.25);
+            }
+          }
+        }
+
+        // Optical corner brackets
+        drawCornerBrackets(SCOPE_L, topY, SCOPE_W, h, 16, C_CHALK, 1.75);
+
+        // Channel header tag inside top-left of scope
+        ctx.fillStyle = accentColor;
+        ctx.fillRect(SCOPE_L + 16, topY + 14, 6, 20);
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 16px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(`${chTag}  //  ${chTitle}`, SCOPE_L + 32, topY + 25);
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const timePhase = (sec / LOOP_SEC) * TWO_PI; // Exact 0..2PI over 12s
+
+        // Stepped 0.25s quantized time for crisp, readable tabular numeric readouts (48 steps per 12s)
+        const secStepped = Math.floor(sec * 4) / 4;
+        const steppedPhase = (secStepped / LOOP_SEC) * TWO_PI;
+
+        // Live right-edge sample phase (xNorm = 1.0)
+        const livePhaseNow = TWO_PI + timePhase;
+        const livePhaseStepped = TWO_PI + steppedPhase;
+
+        const tokLiveNow = sampleThroughput(livePhaseNow);
+        const latLiveNow = sampleLatency(livePhaseNow);
+
+        const tokDisp = sampleThroughput(livePhaseStepped);
+        const latDisp = sampleLatency(livePhaseStepped);
+        const kvCachePct = 71.5 + 8.4 * Math.sin(steppedPhase * 2) + 3.2 * Math.cos(steppedPhase * 3);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 Background (Screen / Add / Luma Matte)
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Top Instrument Header Bar
+        ctx.textBaseline = "middle";
+
+        // Safety Orange CH 01-02 Badge
+        const badgeW = 104;
+        const badgeH = 38;
+        const badgeY = HEADER_Y - badgeH / 2;
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 1.75;
+        ctx.strokeRect(SAFE_L + 1, badgeY + 1, badgeW - 2, badgeH - 2);
+        ctx.fillStyle = C_ORANGE;
+        ctx.fillRect(SAFE_L + 1, badgeY + 1, 7, badgeH - 2);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 18px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillText("CH 01–02", SAFE_L + badgeW / 2 + 3, HEADER_Y + 1);
+
+        // Vertical divider
+        const divX = SAFE_L + badgeW + 22;
+        ctx.strokeStyle = C_GRAPHITE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(divX, HEADER_Y - 14);
+        ctx.lineTo(divX, HEADER_Y + 14);
+        ctx.stroke();
+
+        // Main Instrument Title
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 24px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("INFERENCE TELEMETRY OSCILLOSCOPE", divX + 22, HEADER_Y + 1);
+
+        // Right Header Status Telemetry
+        ctx.fillStyle = C_SAGE;
+        ctx.fillRect(SAFE_R - 114, HEADER_Y - 5, 10, 10);
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("NOMINAL", SAFE_R, HEADER_Y + 1);
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 17px ${FONT_MONO}`;
+        ctx.fillText("CTX 128K  ·  FP16  ·", SAFE_R - 134, HEADER_Y + 1);
+
+        // Top structural hairline rule
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(SAFE_L, TOP_RULE_Y);
+        ctx.lineTo(SAFE_R, TOP_RULE_Y);
+        ctx.stroke();
+
+        // 3. Channel 01: Token Throughput Oscilloscope (80 .. 200 TOK/S)
+        drawScopeGraticule(CH1_TOP, CH1_H, ["200", "170", "140", "110", "080"], "CH-01", "TOKEN THROUGHPUT [TOK/S]", C_CHALK);
+
+        const ch1ValToY = (v) => CH1_BOT - ((v - 80) / 120) * CH1_H;
+
+        // Mean dashed reference line (146 TOK/S)
+        const meanY = ch1ValToY(146);
+        ctx.save();
+        ctx.setLineDash([6, 8]);
+        ctx.strokeStyle = C_GRAPHITE;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(SCOPE_L, meanY);
+        ctx.lineTo(SCOPE_R, meanY);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 13px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("MEAN 146.0", SCOPE_R - 14, meanY - 12);
+
+        // Draw CH-01 continuous periodic waveform + subtle area fill
+        const SAMPLES = 240;
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const xn = i / SAMPLES;
+          const x = SCOPE_L + xn * SCOPE_W;
+          const y = ch1ValToY(sampleThroughput(xn * TWO_PI + timePhase));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = C_CHALK;
+        ctx.lineWidth = 2.5;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+
+        // Subtle stepped area under curve
+        ctx.lineTo(SCOPE_R, CH1_BOT);
+        ctx.lineTo(SCOPE_L, CH1_BOT);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(236, 236, 230, 0.055)";
+        ctx.fill();
+
+        // Live right-edge sample reticle on CH-01
+        const ch1LiveY = ch1ValToY(tokLiveNow);
+        ctx.fillStyle = C_CHALK;
+        ctx.beginPath();
+        ctx.moveTo(SCOPE_R, ch1LiveY - 6);
+        ctx.lineTo(SCOPE_R + 6, ch1LiveY);
+        ctx.lineTo(SCOPE_R, ch1LiveY + 6);
+        ctx.lineTo(SCOPE_R - 6, ch1LiveY);
+        ctx.closePath();
+        ctx.fill();
+
+        // 4. Channel 02: Inference Latency Oscilloscope (0 .. 40 MS)
+        drawScopeGraticule(CH2_TOP, CH2_H, [" 40", " 30", " 20", " 10", " 00"], "CH-02", "INFERENCE LATENCY [MS]", C_ORANGE);
+
+        const ch2ValToY = (v) => CH2_BOT - (v / 40) * CH2_H;
+
+        // P95 SLA dashed threshold line (28 MS)
+        const slaY = ch2ValToY(28);
+        ctx.save();
+        ctx.setLineDash([6, 8]);
+        ctx.strokeStyle = C_ORANGE;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(SCOPE_L, slaY);
+        ctx.lineTo(SCOPE_R, slaY);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = C_ORANGE;
+        ctx.globalAlpha = 0.85;
+        ctx.font = `500 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("P95 THRESHOLD 28.0MS", SCOPE_L + 16, slaY - 12);
+        ctx.globalAlpha = 1;
+
+        // Draw CH-02 waveform + find local latency peak above 26ms for optical detent crosshair
+        let peakVal = -1;
+        let peakX = 0;
+        let peakY = 0;
+
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const xn = i / SAMPLES;
+          const x = SCOPE_L + xn * SCOPE_W;
+          const val = sampleLatency(xn * TWO_PI + timePhase);
+          const y = ch2ValToY(val);
+          if (val > peakVal) {
+            peakVal = val;
+            peakX = x;
+            peakY = y;
+          }
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 2.5;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+
+        ctx.lineTo(SCOPE_R, CH2_BOT);
+        ctx.lineTo(SCOPE_L, CH2_BOT);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(255, 92, 26, 0.08)";
+        ctx.fill();
+
+        // Precision peak-detent crosshair marker on highest latency spike
+        if (peakVal > 24 && peakX > SCOPE_L + 60 && peakX < SCOPE_R - 60) {
+          ctx.strokeStyle = C_ORANGE;
+          ctx.lineWidth = 1.25;
+          ctx.globalAlpha = 0.5;
+          ctx.beginPath();
+          ctx.moveTo(peakX, CH2_TOP);
+          ctx.lineTo(peakX, CH2_BOT);
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+
+          ctx.strokeStyle = C_CHALK;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(peakX - 7, peakY - 7, 14, 14);
+          drawCrosshair(peakX, peakY, 12, C_ORANGE, 1.5);
+
+          // Crisp #000000 backing box behind peak callout so it never collides with grid/threshold text
+          const pkTxt = `PEAK ${peakVal.toFixed(1)}MS`;
+          const pkY = Math.max(CH2_TOP + 54, peakY - 26);
+          ctx.fillStyle = C_BG;
+          ctx.fillRect(peakX - 58, pkY - 11, 116, 22);
+          ctx.strokeStyle = C_ORANGE;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(peakX - 58, pkY - 11, 116, 22);
+
+          ctx.fillStyle = C_CHALK;
+          ctx.font = `600 13px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.fillText(pkTxt, peakX, pkY + 1);
+        }
+
+        // Live right-edge sample reticle on CH-02
+        const ch2LiveY = ch2ValToY(latLiveNow);
+        ctx.fillStyle = C_ORANGE;
+        ctx.beginPath();
+        ctx.moveTo(SCOPE_R, ch2LiveY - 6);
+        ctx.lineTo(SCOPE_R + 6, ch2LiveY);
+        ctx.lineTo(SCOPE_R, ch2LiveY + 6);
+        ctx.lineTo(SCOPE_R - 6, ch2LiveY);
+        ctx.closePath();
+        ctx.fill();
+
+        // 5. Shared Bottom Timebase Vernier Ruler
+        ctx.strokeStyle = C_GRAPHITE;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(SCOPE_L, TIMEBASE_Y - 12);
+        ctx.lineTo(SCOPE_R, TIMEBASE_Y - 12);
+        ctx.stroke();
+
+        for (let i = 0; i <= 24; i++) {
+          const tx = SCOPE_L + (i / 24) * SCOPE_W;
+          const isMajor = i % 4 === 0;
+          ctx.strokeStyle = isMajor ? C_PEWTER : C_GRAPHITE;
+          ctx.lineWidth = isMajor ? 1.5 : 1;
+          ctx.beginPath();
+          ctx.moveTo(tx, TIMEBASE_Y - 12);
+          ctx.lineTo(tx, TIMEBASE_Y - (isMajor ? 2 : 7));
+          ctx.stroke();
+
+          if (isMajor) {
+            const secAgo = -12 + (i / 24) * 12;
+            const lbl = secAgo === 0 ? "0.0S LIVE" : `${secAgo.toFixed(1)}S`;
+            ctx.fillStyle = secAgo === 0 ? C_CHALK : C_PEWTER;
+            ctx.font = `500 14px ${FONT_MONO}`;
+            ctx.textAlign = i === 0 ? "left" : i === 24 ? "right" : "center";
+            ctx.fillText(lbl, tx, TIMEBASE_Y + 14);
+          }
+        }
+
+        // 6. Right Precision Telemetry Readout Column (4 Modular Lab Readouts)
+        const modGap = 26;
+        const modH1 = 230;
+        const modH2 = 230;
+        const modH3 = 224;
+        const modH4 = 188;
+
+        // --- Module 1: CH-01 THROUGHPUT ---
+        const m1Y = CH1_TOP;
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(PANEL_L, m1Y, PANEL_W, modH1);
+        drawCornerBrackets(PANEL_L, m1Y, PANEL_W, modH1, 12, C_PEWTER, 1.5);
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("CH-01 // THROUGHPUT", PANEL_L + 24, m1Y + 34);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 68px ${FONT_MONO}`;
+        drawTabularText(tokDisp.toFixed(1), PANEL_L + 46, m1Y + 114, 42, "left");
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 20px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("TOK/S", PANEL_R - 24, m1Y + 126);
+
+        // 20-segment horizontal throughput meter
+        const segs = 20;
+        const segGap = 6;
+        const segAreaW = PANEL_W - 48;
+        const segW = (segAreaW - segGap * (segs - 1)) / segs;
+        const tokNorm = Math.max(0, Math.min(1, (tokLiveNow - 80) / 120));
+        const litSegs1 = Math.round(tokNorm * segs);
+
+        for (let s = 0; s < segs; s++) {
+          const sx = PANEL_L + 24 + s * (segW + segGap);
+          ctx.fillStyle = s < litSegs1 ? C_CHALK : C_GRAPHITE_DIM;
+          ctx.fillRect(sx, m1Y + 174, segW, 24);
+        }
+
+        // --- Module 2: CH-02 INFERENCE LATENCY ---
+        const m2Y = m1Y + modH1 + modGap;
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(PANEL_L, m2Y, PANEL_W, modH2);
+        drawCornerBrackets(PANEL_L, m2Y, PANEL_W, modH2, 12, C_ORANGE, 1.5);
+
+        ctx.fillStyle = C_ORANGE;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("CH-02 // INFERENCE LATENCY", PANEL_L + 24, m2Y + 34);
+
+        ctx.fillStyle = latDisp > 26 ? C_ORANGE : C_CHALK;
+        ctx.font = `600 68px ${FONT_MONO}`;
+        drawTabularText(latDisp.toFixed(1).padStart(4, " "), PANEL_L + 46, m2Y + 114, 42, "left");
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 20px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("MS", PANEL_R - 24, m2Y + 126);
+
+        const latNorm = Math.max(0, Math.min(1, latLiveNow / 40));
+        const litSegs2 = Math.round(latNorm * segs);
+        for (let s = 0; s < segs; s++) {
+          const sx = PANEL_L + 24 + s * (segW + segGap);
+          ctx.fillStyle = s < litSegs2 ? (s >= 13 ? C_ORANGE : C_PEWTER) : C_GRAPHITE_DIM;
+          ctx.fillRect(sx, m2Y + 174, segW, 24);
+        }
+
+        // --- Module 3: KV-CACHE & BATCH ALLOCATION ---
+        const m3Y = m2Y + modH2 + modGap;
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(PANEL_L, m3Y, PANEL_W, modH3);
+        drawCornerBrackets(PANEL_L, m3Y, PANEL_W, modH3, 12, C_GRAPHITE, 1.5);
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("MEMORY // KV-CACHE ALLOC", PANEL_L + 24, m3Y + 34);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 44px ${FONT_MONO}`;
+        drawTabularText(`${kvCachePct.toFixed(1)}%`, PANEL_L + 40, m3Y + 102, 28, "left");
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 17px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("BATCH 64", PANEL_R - 24, m3Y + 104);
+
+        // Continuous fine bar with threshold tick at 85%
+        const barX = PANEL_L + 24;
+        const barY = m3Y + 158;
+        const barW = PANEL_W - 48;
+        const barH = 18;
+        ctx.fillStyle = C_GRAPHITE_DIM;
+        ctx.fillRect(barX, barY, barW, barH);
+        ctx.fillStyle = kvCachePct > 80 ? C_ORANGE : C_CHALK;
+        ctx.fillRect(barX, barY, barW * (kvCachePct / 100), barH);
+
+        // 85% warning notch
+        const warnX = barX + barW * 0.85;
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(warnX, barY - 6);
+        ctx.lineTo(warnX, barY + barH + 6);
+        ctx.stroke();
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("0 GB", barX, barY + 36);
+        ctx.textAlign = "right";
+        ctx.fillText("80 GB VRAM", PANEL_R - 24, barY + 36);
+
+        // --- Module 4: SYSTEM DIAGNOSTIC SPEC ---
+        const m4Y = m3Y + modH3 + modGap;
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(PANEL_L, m4Y, PANEL_W, modH4);
+        drawCornerBrackets(PANEL_L, m4Y, PANEL_W, modH4, 12, C_GRAPHITE, 1.5);
+
+        const specs = [
+          { k: "PRECISION",  v: "BF16 / FP8", col: C_CHALK },
+          { k: "ATTN HEADS", v: "64 / 64",    col: C_CHALK },
+          { k: "TTFT P50",   v: "14.2 MS",    col: C_PEWTER },
+          { k: "PIPELINE",   v: "NOMINAL",    col: C_SAGE }
+        ];
+        for (let i = 0; i < specs.length; i++) {
+          const sy = m4Y + 36 + i * 38;
+          ctx.fillStyle = C_PEWTER;
+          ctx.font = `500 15px ${FONT_MONO}`;
+          ctx.textAlign = "left";
+          ctx.fillText(specs[i].k, PANEL_L + 24, sy);
+
+          ctx.fillStyle = specs[i].col;
+          ctx.font = `600 16px ${FONT_MONO}`;
+          ctx.textAlign = "right";
+          ctx.fillText(specs[i].v, PANEL_R - 24, sy);
+        }
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

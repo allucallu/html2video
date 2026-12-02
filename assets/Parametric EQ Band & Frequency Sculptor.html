@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Parametric EQ Band & Frequency Sculptor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Graph surface
+      const C_STONE      = "#E5E3DC"; // Recessed wells & spectrum bars
+      const C_STONE_DEEP = "#D8D5CC"; // Subtle baseline
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_GRID       = "#E7E5DE"; // Calibration grid
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, curve & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Low-cut / attenuation accent
+      const C_COBALT     = "#2563EB"; // Presence boost accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 12.0; // Exact 12s deterministic seamless loop
+
+      // Centered EQ hardware console in 2560x1440 with generous safe margins
+      const MOD_W = 1520;
+      const MOD_H = 820;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 520
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 310
+      const MOD_R = 34;
+      const PAD_X = 42;
+
+      // Recessed graph bay
+      const GRAPH_X = MOD_X + PAD_X + 58;
+      const GRAPH_Y = MOD_Y + 136;
+      const GRAPH_W = MOD_W - PAD_X * 2 - 74; // 1362
+      const GRAPH_H = 564;
+      const ZERO_Y  = GRAPH_Y + GRAPH_H / 2; // 0 dB center line
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Compute 3-band EQ parameters at time `sec` in [0, 12)
+      function computeState(sec) {
+        let g1 = 0; // Band 1 Low-Cut (-9.5 dB max)
+        let g2 = 0; // Band 2 Presence Bell (+6.8 dB max)
+        let q2 = 0.085; // Bell width (tightens subtly on boost)
+        let g3 = 0; // Band 3 Air Shelf (+3.4 dB max)
+
+        let activeBand = 0; // 0 = none, 1 = HPF, 2 = BELL, 3 = AIR
+
+        if (sec >= 0.55 && sec < 8.05) {
+          // Band 1 drops (0.55 -> 2.45)
+          g1 = -9.5 * easeOutStrong(seg(sec, 0.55, 2.45));
+          // Band 2 rises (2.65 -> 4.75) + Q narrows slightly as follow-through
+          const u2 = easeOutStrong(seg(sec, 2.65, 4.75));
+          g2 = 6.8 * u2;
+          q2 = 0.095 - 0.022 * easeOutStrong(seg(sec, 3.05, 5.15));
+          // Band 3 lifts gently (5.00 -> 6.45)
+          g3 = 3.4 * easeOutStrong(seg(sec, 5.00, 6.45));
+
+          if (sec < 2.55) activeBand = 1;
+          else if (sec < 4.95) activeBand = 2;
+          else if (sec < 6.65) activeBand = 3;
+          else activeBand = 2;
+        } else if (sec >= 8.05 && sec < 11.45) {
+          const ru = easeInOutStrong(seg(sec, 8.05, 11.45));
+          g1 = -9.5 * (1 - ru);
+          g2 = 6.8 * (1 - ru);
+          q2 = 0.073 + 0.022 * ru;
+          g3 = 3.4 * (1 - ru);
+          activeBand = 0;
+        }
+
+        // Fixed normalized frequency positions along log axis
+        const f1 = 0.14; // ~95 Hz
+        const f2 = 0.62; // ~3.2 kHz
+        const f3 = 0.86; // ~10 kHz
+
+        return { g1, g2, q2, g3, f1, f2, f3, activeBand };
+      }
+
+      // Evaluate combined EQ gain in dB (-12..+12) at normalized x in [0, 1]
+      function evalEqDb(nx, st) {
+        // Band 1: Smooth low-shelf / HPF roll-off
+        const s1 = 1 / (1 + Math.exp((nx - st.f1) / 0.048));
+        const b1 = st.g1 * s1;
+
+        // Band 2: Parametric Gaussian bell at f2
+        const d2 = (nx - st.f2) / st.q2;
+        const b2 = st.g2 * Math.exp(-0.5 * d2 * d2);
+
+        // Band 3: Smooth high-shelf lift at f3
+        const s3 = 1 / (1 + Math.exp(-(nx - st.f3) / 0.055));
+        const b3 = st.g3 * s3;
+
+        return Math.max(-12, Math.min(12, b1 + b2 + b3));
+      }
+
+      function dbToY(db) {
+        return ZERO_Y - (db / 12.0) * (GRAPH_H / 2 - 22);
+      }
+
+      function formatDb(val) {
+        const r = Math.round(val * 10) / 10;
+        if (Math.abs(r) < 0.05) return "+0.0";
+        return (r > 0 ? "+" : "-") + Math.abs(r).toFixed(1);
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.activeBand === 1 ? C_VERMILION : (st.activeBand >= 2 ? C_COBALT : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("PARAMETRIC EQ", ledX + 22, headY + 1);
+
+        // Vertical divider
+        ctx.beginPath();
+        ctx.moveTo(ledX + 224, headY - 14);
+        ctx.lineTo(ledX + 224, headY + 14);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // 3 Band selector pills
+        const bandPills = [
+          { id: 1, label: "01 · LOW CUT", color: C_VERMILION },
+          { id: 2, label: "02 · PRESENCE", color: C_COBALT },
+          { id: 3, label: "03 · AIR", color: C_CHARCOAL }
+        ];
+        let bxCursor = ledX + 244;
+        for (const bp of bandPills) {
+          const pw = bp.id === 3 ? 114 : 148;
+          const ph = 34;
+          const isAct = st.activeBand === bp.id;
+          roundRectPath(bxCursor, headY - ph / 2, pw, ph, ph / 2);
+          ctx.fillStyle = isAct ? bp.color : C_STONE;
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = isAct ? bp.color : C_HAIRLINE;
+          ctx.stroke();
+
+          ctx.font = `600 12px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = isAct ? C_ALABASTER : C_SLATE;
+          ctx.fillText(bp.label, bxCursor + pw / 2, headY + 1);
+          bxCursor += pw + 10;
+        }
+
+        // Right-aligned live active band FREQ & GAIN LCD well
+        const lcdW = 294;
+        const lcdH = 44;
+        const lcdX = MOD_X + MOD_W - PAD_X - lcdW;
+        const lcdY = headY - lcdH / 2;
+        roundRectPath(lcdX, lcdY, lcdW, lcdH, 10);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        let dispFreq = " 3.2 kHz";
+        let dispGain = formatDb(st.g2) + " dB";
+        let dispCol = C_CHARCOAL;
+        if (st.activeBand === 1) {
+          dispFreq = "  95 Hz ";
+          dispGain = formatDb(st.g1) + " dB";
+          dispCol = C_VERMILION;
+        } else if (st.activeBand === 2) {
+          dispFreq = " 3.2 kHz";
+          dispGain = formatDb(st.g2) + " dB";
+          dispCol = C_COBALT;
+        } else if (st.activeBand === 3) {
+          dispFreq = "10.0 kHz";
+          dispGain = formatDb(st.g3) + " dB";
+          dispCol = C_CHARCOAL;
+        }
+
+        ctx.font = `600 15px ${FONT_MONO}`;
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        drawTabularText(dispFreq, lcdX + 20, headY + 1, 10.6, "left");
+        ctx.fillStyle = dispCol;
+        drawTabularText(dispGain, lcdX + lcdW - 20, headY + 1, 10.8, "right");
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. RECESSED FREQUENCY GRAPH BAY
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H, 18);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Clip inside graph bay
+        ctx.save();
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H, 18);
+        ctx.clip();
+
+        // Logarithmic frequency grid lines
+        const FREQ_MARKS = [
+          { x: 0.08, lbl: "60" },
+          { x: 0.19, lbl: "125" },
+          { x: 0.30, lbl: "250" },
+          { x: 0.42, lbl: "500" },
+          { x: 0.54, lbl: "1k" },
+          { x: 0.66, lbl: "2k" },
+          { x: 0.77, lbl: "4k" },
+          { x: 0.87, lbl: "8k" },
+          { x: 0.95, lbl: "16k" }
+        ];
+
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = C_GRID;
+        for (const fm of FREQ_MARKS) {
+          const x = GRAPH_X + fm.x * GRAPH_W;
+          ctx.beginPath();
+          ctx.moveTo(x, GRAPH_Y);
+          ctx.lineTo(x, GRAPH_Y + GRAPH_H);
+          ctx.stroke();
+        }
+
+        // Horizontal dB lines (+12, +6, 0, -6, -12)
+        for (const db of [-12, -6, 6, 12]) {
+          const y = dbToY(db);
+          ctx.beginPath();
+          ctx.moveTo(GRAPH_X, y);
+          ctx.lineTo(GRAPH_X + GRAPH_W, y);
+          ctx.stroke();
+        }
+
+        // 0 dB center reference line
+        ctx.save();
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.moveTo(GRAPH_X, ZERO_Y);
+        ctx.lineTo(GRAPH_X + GRAPH_W, ZERO_Y);
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = "#CFCBC0";
+        ctx.stroke();
+        ctx.restore();
+
+        // Subtle reactive deterministic spectrum analyzer bars along bottom of graph bay
+        const SPEC_N = 64;
+        const specPitch = GRAPH_W / SPEC_N;
+        const specW = specPitch - 6;
+        for (let b = 0; b < SPEC_N; b++) {
+          const nx = (b + 0.5) / SPEC_N;
+          // Pure integer-harmonic periodic spectrum envelope (seamless at t=0 and t=12)
+          const base =
+            0.34 +
+            0.16 * Math.sin(phase * 3 + b * 0.25) +
+            0.12 * Math.cos(phase * 5 - b * 0.42) +
+            0.08 * Math.sin(phase * 7 + b * 0.18);
+          // Natural musical tilt (slightly stronger lows, gentler highs) + EQ curve reaction!
+          const tilt = 1.15 - nx * 0.48;
+          const eqDb = evalEqDb(nx, st);
+          const eqGainLin = Math.pow(10, eqDb / 24);
+          const h = clamp01(base * tilt * eqGainLin * 0.55) * (GRAPH_H * 0.62);
+
+          const bx = GRAPH_X + b * specPitch + 3;
+          const by = GRAPH_Y + GRAPH_H - h;
+          ctx.fillStyle = "#EAE8E1";
+          roundRectPath(bx, by, specW, h + 4, 3);
+          ctx.fill();
+        }
+
+        // Tinted area fill between 0 dB and EQ curve (Vermilion below 0, Cobalt above 0)
+        const SAMPLES = 160;
+        // Positive (boost) fill
+        ctx.beginPath();
+        ctx.moveTo(GRAPH_X, ZERO_Y);
+        for (let i = 0; i <= SAMPLES; i++) {
+          const nx = i / SAMPLES;
+          const db = Math.max(0, evalEqDb(nx, st));
+          ctx.lineTo(GRAPH_X + nx * GRAPH_W, dbToY(db));
+        }
+        ctx.lineTo(GRAPH_X + GRAPH_W, ZERO_Y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(37, 99, 235, 0.11)";
+        ctx.fill();
+
+        // Negative (cut) fill
+        ctx.beginPath();
+        ctx.moveTo(GRAPH_X, ZERO_Y);
+        for (let i = 0; i <= SAMPLES; i++) {
+          const nx = i / SAMPLES;
+          const db = Math.min(0, evalEqDb(nx, st));
+          ctx.lineTo(GRAPH_X + nx * GRAPH_W, dbToY(db));
+        }
+        ctx.lineTo(GRAPH_X + GRAPH_W, ZERO_Y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(230, 59, 46, 0.11)";
+        ctx.fill();
+
+        // Main EQ frequency response curve (Charcoal #18181A)
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const nx = i / SAMPLES;
+          const x = GRAPH_X + nx * GRAPH_W;
+          const y = dbToY(evalEqDb(nx, st));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        ctx.restore(); // end graph bay clip
+
+        // Axis labels (outside bay, crisp Swiss typography)
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (const db of [12, 6, 0, -6, -12]) {
+          const lbl = db > 0 ? `+${db}` : `${db}`;
+          ctx.fillText(lbl, GRAPH_X - 16, dbToY(db));
+        }
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        const FREQ_AXIS = [
+          { x: 0.08, lbl: "60Hz" },
+          { x: 0.19, lbl: "125Hz" },
+          { x: 0.30, lbl: "250Hz" },
+          { x: 0.42, lbl: "500Hz" },
+          { x: 0.54, lbl: "1kHz" },
+          { x: 0.66, lbl: "2kHz" },
+          { x: 0.77, lbl: "4kHz" },
+          { x: 0.87, lbl: "8kHz" },
+          { x: 0.95, lbl: "16kHz" }
+        ];
+        for (const fa of FREQ_AXIS) {
+          ctx.fillText(fa.lbl, GRAPH_X + fa.x * GRAPH_W, GRAPH_Y + GRAPH_H + 16);
+        }
+
+        // 5. THREE NUMBERED BAND NODES (1, 2, 3) riding on the curve
+        const drawNode = (num, nx, color, isAct) => {
+          const cx = GRAPH_X + nx * GRAPH_W;
+          const cy = dbToY(evalEqDb(nx, st));
+
+          if (isAct) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, 26, 0, TWO_PI);
+            ctx.fillStyle = color === C_VERMILION ? "rgba(230, 59, 46, 0.16)" : "rgba(37, 99, 235, 0.16)";
+            ctx.fill();
+          }
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, 18, 0, TWO_PI);
+          ctx.fillStyle = isAct ? color : C_ALABASTER;
+          ctx.fill();
+          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = isAct ? C_CHARCOAL : color;
+          ctx.stroke();
+
+          ctx.font = `700 16px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = isAct ? C_ALABASTER : C_CHARCOAL;
+          ctx.fillText(String(num), cx, cy + 1);
+        };
+
+        drawNode(1, st.f1, C_VERMILION, st.activeBand === 1);
+        drawNode(2, st.f2, C_COBALT, st.activeBand === 2);
+        drawNode(3, st.f3, C_CHARCOAL, st.activeBand === 3);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

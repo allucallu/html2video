@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Keyframe Bezier Curve & Easing Handle</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Graph surface
+      const C_STONE      = "#E5E3DC"; // Recessed rails & wells
+      const C_STONE_DEEP = "#D6D3CA"; // Preview rail track
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_GRID       = "#E7E5DE"; // Calibration grid
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, curve & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Motion tracer & preview puck
+      const C_COBALT     = "#2563EB"; // Tangent handles & active morph
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 12.0; // 3 cycles x 4s exact seamless loop
+
+      // Centered console in 2560x1440 with generous safe margins
+      const MOD_W = 1260;
+      const MOD_H = 900;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 650
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 270
+      const MOD_R = 32;
+      const PAD_X = 42;
+
+      // Graph plot box inside the console
+      const GRAPH_X = MOD_X + PAD_X + 64;
+      const GRAPH_Y = MOD_Y + 144;
+      const GRAPH_W = MOD_W - PAD_X * 2 - 96; // 1080
+      const GRAPH_H = 516;
+
+      // Bottom motion preview rail
+      const RAIL_Y = MOD_Y + MOD_H - 126;
+      const RAIL_H = 82;
+      const RAIL_X = MOD_X + PAD_X;
+      const RAIL_W = MOD_W - PAD_X * 2;
+
+      // 3 iconic easing profiles (Emil Kowalski curves)
+      const PROFILES = [
+        { name: "LINEAR",   p1x: 0.33, p1y: 0.33, p2x: 0.67, p2y: 0.67 },
+        { name: "EASE-OUT", p1x: 0.23, p1y: 1.00, p2x: 0.32, p2y: 1.00 },
+        { name: "S-CURVE",  p1x: 0.77, p1y: 0.00, p2x: 0.175, p2y: 1.00 }
+      ];
+
+      function evalCubicBezier(x, p1x, p1y, p2x, p2y) {
+        if (x <= 0) return 0;
+        if (x >= 1) return 1;
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        let t = x;
+        for (let i = 0; i < 6; i++) {
+          const err = sx(t) - x;
+          const d = dx(t);
+          if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+          t -= err / d;
+        }
+        return sy(Math.max(0, Math.min(1, t)));
+      }
+
+      const easeOutStrong   = (u) => evalCubicBezier(u, 0.23, 1.0, 0.32, 1.0);
+      const easeInOutStrong = (u) => evalCubicBezier(u, 0.77, 0.0, 0.175, 1.0);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      function computeState(sec) {
+        const cycleDur = 4.0;
+        const cycleIdx = Math.floor(sec / cycleDur) % 3;
+        const nextIdx = (cycleIdx + 1) % 3;
+        const lt = sec - cycleIdx * cycleDur; // 0..4.0
+
+        const cur = PROFILES[cycleIdx];
+        const nxt = PROFILES[nextIdx];
+
+        // Handle morph window: 2.90s -> 3.88s
+        const morphU = easeInOutStrong(seg(lt, 2.90, 3.88));
+        const isMorphing = Math.sin(seg(lt, 2.90, 3.88) * Math.PI);
+
+        const p1x = lerp(cur.p1x, nxt.p1x, morphU);
+        const p1y = lerp(cur.p1y, nxt.p1y, morphU);
+        const p2x = lerp(cur.p2x, nxt.p2x, morphU);
+        const p2y = lerp(cur.p2y, nxt.p2y, morphU);
+
+        // Motion preview sweep: 0.35s -> 2.15s (forward along active curve), hold 2.15..2.65, smooth return 2.65..3.15
+        let sweepU = 0;
+        let isSweeping = 0;
+        let showTrail = 0;
+        if (lt >= 0.35 && lt < 2.15) {
+          sweepU = seg(lt, 0.35, 2.15);
+          isSweeping = 1;
+          showTrail = Math.sin(sweepU * Math.PI);
+        } else if (lt >= 2.15 && lt < 2.65) {
+          sweepU = 1.0;
+        } else if (lt >= 2.65 && lt < 3.15) {
+          sweepU = 1.0 - easeOutStrong(seg(lt, 2.65, 3.15));
+        } else {
+          sweepU = 0;
+        }
+
+        // Keyframe diamond press/tap feedback when sweep triggers or finishes morph
+        const kfPress0 = Math.sin(seg(lt, 0.25, 0.50) * Math.PI);
+        const kfPress1 = Math.sin(seg(lt, 2.08, 2.38) * Math.PI);
+
+        // Active preset pill index switches cleanly halfway through morph
+        const activePresetIdx = morphU > 0.55 ? nextIdx : cycleIdx;
+
+        return {
+          p1x, p1y, p2x, p2y,
+          sweepU,
+          isSweeping,
+          showTrail,
+          isMorphing,
+          kfPress0,
+          kfPress1,
+          activePresetIdx
+        };
+      }
+
+      // Map normalized graph coordinates (nx, ny in [0,1]) to canvas coordinates
+      function gx(nx) { return GRAPH_X + nx * GRAPH_W; }
+      function gy(ny) { return GRAPH_Y + (1 - ny) * GRAPH_H; }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.isMorphing > 0.2 ? C_COBALT : (st.isSweeping ? C_VERMILION : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("GRAPH EDITOR", ledX + 22, headY + 1);
+
+        // Vertical divider
+        ctx.beginPath();
+        ctx.moveTo(ledX + 206, headY - 14);
+        ctx.lineTo(ledX + 206, headY + 14);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // 3 Preset Pills: LINEAR | EASE-OUT | S-CURVE
+        const pillNames = ["LINEAR", "EASE-OUT", "S-CURVE"];
+        const pillWidths = [104, 122, 114];
+        let pxCursor = ledX + 226;
+        for (let i = 0; i < 3; i++) {
+          const pw = pillWidths[i];
+          const ph = 34;
+          const isAct = i === st.activePresetIdx;
+          roundRectPath(pxCursor, headY - ph / 2, pw, ph, ph / 2);
+          ctx.fillStyle = isAct ? C_CHARCOAL : C_STONE;
+          ctx.fill();
+          ctx.lineWidth = 1.8;
+          ctx.strokeStyle = isAct ? C_CHARCOAL : C_HAIRLINE;
+          ctx.stroke();
+
+          ctx.font = `600 13px ${FONT_SANS}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = isAct ? C_ALABASTER : C_SLATE;
+          ctx.fillText(pillNames[i], pxCursor + pw / 2, headY + 1);
+          pxCursor += pw + 10;
+        }
+
+        // Right-aligned live cubic-bezier tabular readout
+        const tupleW = 310;
+        const tupleH = 42;
+        const tupleX = MOD_X + MOD_W - PAD_X - tupleW;
+        const tupleY = headY - tupleH / 2;
+
+        roundRectPath(tupleX, tupleY, tupleW, tupleH, 10);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        const f2 = (v) => v.toFixed(2);
+        const tupleStr = `${f2(st.p1x)}, ${f2(st.p1y)}, ${f2(st.p2x)}, ${f2(st.p2y)}`;
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.isMorphing > 0.25 ? C_COBALT : C_CHARCOAL;
+        drawTabularText(tupleStr, tupleX + tupleW / 2, headY + 1, 12.2, "center");
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. RECESSED GRAPH CALIBRATION BAY
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H, 16);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Clip inside graph bay for clean grid & shaded curve area
+        ctx.save();
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H, 16);
+        ctx.clip();
+
+        // Calibration grid (8 cols x 6 rows)
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = C_GRID;
+        for (let c = 1; c < 8; c++) {
+          const x = GRAPH_X + (c / 8) * GRAPH_W;
+          ctx.beginPath();
+          ctx.moveTo(x, GRAPH_Y);
+          ctx.lineTo(x, GRAPH_Y + GRAPH_H);
+          ctx.stroke();
+        }
+        for (let r = 1; r < 6; r++) {
+          const y = GRAPH_Y + (r / 6) * GRAPH_H;
+          ctx.beginPath();
+          ctx.moveTo(GRAPH_X, y);
+          ctx.lineTo(GRAPH_X + GRAPH_W, y);
+          ctx.stroke();
+        }
+
+        // Subtle dashed linear reference diagonal (0,0 -> 1,1)
+        ctx.save();
+        ctx.setLineDash([7, 7]);
+        ctx.beginPath();
+        ctx.moveTo(gx(0), gy(0));
+        ctx.lineTo(gx(1), gy(1));
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = "#D4D1C7";
+        ctx.stroke();
+        ctx.restore();
+
+        // Subtle tinted area under active bezier curve
+        ctx.beginPath();
+        ctx.moveTo(gx(0), gy(0));
+        ctx.bezierCurveTo(gx(st.p1x), gy(st.p1y), gx(st.p2x), gy(st.p2y), gx(1), gy(1));
+        ctx.lineTo(gx(1), gy(0));
+        ctx.closePath();
+        ctx.fillStyle = "rgba(37, 99, 235, 0.055)";
+        ctx.fill();
+
+        ctx.restore();
+
+        // Axis labels (outside graph bay, crisp Swiss alignment)
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText("1.0", GRAPH_X - 16, gy(1) + 4);
+        ctx.fillText("0.5", GRAPH_X - 16, gy(0.5));
+        ctx.fillText("0.0", GRAPH_X - 16, gy(0) - 2);
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        ctx.fillText("0%", gx(0), GRAPH_Y + GRAPH_H + 24);
+        ctx.fillText("50%", gx(0.5), GRAPH_Y + GRAPH_H + 24);
+        ctx.fillText("100%", gx(1), GRAPH_Y + GRAPH_H + 24);
+
+        // 5. MAIN CUBIC-BEZIER CURVE (Deep Charcoal #18181A)
+        ctx.beginPath();
+        ctx.moveTo(gx(0), gy(0));
+        ctx.bezierCurveTo(gx(st.p1x), gy(st.p1y), gx(st.p2x), gy(st.p2y), gx(1), gy(1));
+        ctx.lineWidth = 5;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Live Vermilion traced segment along curve up to sweepU
+        if (st.sweepU > 0.005) {
+          const STEPS = 64;
+          const maxS = Math.max(1, Math.round(st.sweepU * STEPS));
+          ctx.beginPath();
+          for (let s = 0; s <= maxS; s++) {
+            const u = (s / maxS) * st.sweepU;
+            const val = evalCubicBezier(u, st.p1x, st.p1y, st.p2x, st.p2y);
+            const cx = gx(u);
+            const cy = gy(val);
+            if (s === 0) ctx.moveTo(cx, cy);
+            else ctx.lineTo(cx, cy);
+          }
+          ctx.lineWidth = 5;
+          ctx.lineCap = "round";
+          ctx.strokeStyle = C_VERMILION;
+          ctx.stroke();
+
+          // Orthogonal crosshair hairlines from live tracer point to X & Y axes
+          const curVal = evalCubicBezier(st.sweepU, st.p1x, st.p1y, st.p2x, st.p2y);
+          const tx = gx(st.sweepU);
+          const ty = gy(curVal);
+
+          ctx.save();
+          ctx.setLineDash([4, 5]);
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = "rgba(230, 59, 46, 0.45)";
+          ctx.beginPath();
+          ctx.moveTo(tx, ty);
+          ctx.lineTo(tx, gy(0));
+          ctx.moveTo(tx, ty);
+          ctx.lineTo(gx(0), ty);
+          ctx.stroke();
+          ctx.restore();
+
+          // Tracer dot riding directly on the curve
+          ctx.beginPath();
+          ctx.arc(tx, ty, 9, 0, TWO_PI);
+          ctx.fillStyle = C_VERMILION;
+          ctx.fill();
+          ctx.lineWidth = 2.5;
+          ctx.strokeStyle = C_ALABASTER;
+          ctx.stroke();
+        }
+
+        // 6. COBALT TANGENT HANDLES (P0 -> P1 and P3 -> P2)
+        const drawHandle = (ax, ay, hx, hy) => {
+          // Tangent arm line
+          ctx.beginPath();
+          ctx.moveTo(ax, ay);
+          ctx.lineTo(hx, hy);
+          ctx.lineWidth = 2.8;
+          ctx.strokeStyle = C_COBALT;
+          ctx.stroke();
+
+          // Tactile circular grab handle
+          const r = 12 + st.isMorphing * 2.5;
+          ctx.beginPath();
+          ctx.arc(hx, hy, r, 0, TWO_PI);
+          ctx.fillStyle = st.isMorphing > 0.3 ? C_COBALT : C_PAPER;
+          ctx.fill();
+          ctx.lineWidth = 3.5;
+          ctx.strokeStyle = C_COBALT;
+          ctx.stroke();
+
+          // Tiny inner precision dot
+          ctx.beginPath();
+          ctx.arc(hx, hy, 3.2, 0, TWO_PI);
+          ctx.fillStyle = st.isMorphing > 0.3 ? C_PAPER : C_COBALT;
+          ctx.fill();
+        };
+
+        drawHandle(gx(0), gy(0), gx(st.p1x), gy(st.p1y));
+        drawHandle(gx(1), gy(1), gx(st.p2x), gy(st.p2y));
+
+        // 7. KEYFRAME DIAMONDS (P0 & P3 with Press/Tap micro-feedback)
+        const drawKeyframeDiamond = (x, y, pressAmt) => {
+          const s = 15 * (1 - pressAmt * 0.14);
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.beginPath();
+          ctx.moveTo(0, -s);
+          ctx.lineTo(s, 0);
+          ctx.lineTo(0, s);
+          ctx.lineTo(-s, 0);
+          ctx.closePath();
+          ctx.fillStyle = pressAmt > 0.2 ? C_VERMILION : C_ALABASTER;
+          ctx.fill();
+          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = C_CHARCOAL;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(0, 0, 3.2, 0, TWO_PI);
+          ctx.fillStyle = pressAmt > 0.2 ? C_ALABASTER : C_CHARCOAL;
+          ctx.fill();
+          ctx.restore();
+        };
+
+        drawKeyframeDiamond(gx(0), gy(0), st.kfPress0);
+        drawKeyframeDiamond(gx(1), gy(1), st.kfPress1);
+
+        // 8. BOTTOM MOTION PREVIEW RAIL (Real-time demonstration of active curve!)
+        roundRectPath(RAIL_X, RAIL_Y, RAIL_W, RAIL_H, 16);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Left rail label
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("PREVIEW", RAIL_X + 24, RAIL_Y + RAIL_H / 2 + 1);
+
+        const trackStart = RAIL_X + 124;
+        const trackEnd = RAIL_X + RAIL_W - 44;
+        const trackLen = trackEnd - trackStart;
+        const railMidY = RAIL_Y + RAIL_H / 2;
+
+        // Recessed groove line
+        ctx.beginPath();
+        ctx.moveTo(trackStart, railMidY);
+        ctx.lineTo(trackEnd, railMidY);
+        ctx.lineWidth = 8;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = C_STONE_DEEP;
+        ctx.stroke();
+
+        // End detent notches
+        for (const nx of [trackStart, trackStart + trackLen * 0.5, trackEnd]) {
+          ctx.beginPath();
+          ctx.moveTo(nx, railMidY - 14);
+          ctx.lineTo(nx, railMidY + 14);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = C_SLATE_DIM;
+          ctx.stroke();
+        }
+
+        // Staggered ghost trail dots during active sweep (visually shows acceleration!)
+        if (st.showTrail > 0.02) {
+          for (let g = 4; g >= 1; g--) {
+            const gu = Math.max(0, st.sweepU - g * 0.045);
+            const gVal = evalCubicBezier(gu, st.p1x, st.p1y, st.p2x, st.p2y);
+            const gpx = trackStart + gVal * trackLen;
+            ctx.save();
+            ctx.globalAlpha = (0.28 - g * 0.055) * st.showTrail;
+            ctx.beginPath();
+            ctx.arc(gpx, railMidY, 13 - g * 1.2, 0, TWO_PI);
+            ctx.fillStyle = C_VERMILION;
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+
+        // Main Vermilion motion preview puck
+        const easedPos = evalCubicBezier(st.sweepU, st.p1x, st.p1y, st.p2x, st.p2y);
+        const puckX = trackStart + easedPos * trackLen;
+
+        ctx.beginPath();
+        ctx.arc(puckX, railMidY, 18, 0, TWO_PI);
+        ctx.fillStyle = C_VERMILION;
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(puckX, railMidY, 4.5, 0, TWO_PI);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

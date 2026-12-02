@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Radial Context Window & Benchmark Calibration Dial</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Precision Lab Telemetry & Industrial Instrumentation
+      const C_BG = "#000000";
+      const C_CHALK = "#ECECE6";
+      const C_PEWTER = "#8A9094";
+      const C_GRAPHITE = "#3A3F45";
+      const C_GRAPHITE_DIM = "#202428";
+      const C_ORANGE = "#FF5C1A";
+      const C_SAGE = "#5FA896";
+
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const START_ANGLE = -Math.PI / 2; // 12 o'clock datum
+      const LOOP_SEC = 12.0;
+
+      // Geometry (centered in 2560x1440 with >=160px broadcast safe margins)
+      const SAFE_L = 160;
+      const SAFE_R = LOGICAL_W - 160; // 2400
+      const CX = LOGICAL_W / 2;       // 1280
+      const CY = LOGICAL_H / 2;       // 720
+
+      const R_VERNIER_IN = 496;
+      const R_VERNIER_OUT = 516;
+      const R_INNER_RETICLE = 278;
+
+      const METRICS = [
+        { id: "ACC", name: "ACCURACY",   target: 94.2, r: 432, color: C_CHALK,  enter0: 0.25, exit0: 9.15, phase: 0 },
+        { id: "EFF", name: "EFFICIENCY", target: 86.8, r: 386, color: C_PEWTER, enter0: 0.55, exit0: 9.35, phase: 1.4 },
+        { id: "CTX", name: "CONTEXT",    target: 78.5, r: 340, color: C_ORANGE, enter0: 0.85, exit0: 9.55, phase: 2.7 }
+      ];
+
+      const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+      const easeOutQuart = (t) => 1 - Math.pow(1 - clamp01(t), 4);
+      const easeInOutQuart = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 8 * x * x * x * x : 1 - Math.pow(-2 * x + 2, 4) / 2;
+      };
+
+      function drawTabularText(text, x, y, charStep, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * charStep;
+        else if (align === "center") startX = x - ((len - 1) * charStep) / 2;
+
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * charStep, y);
+        }
+      }
+
+      function drawCornerBrackets(x, y, w, h, len, color, lw) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+        ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+        ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+        ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+        ctx.stroke();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+
+        // Constant linear rotation on outer vernier scale (exact 1 full revolution per 12s)
+        const vernierRot = (sec / LOOP_SEC) * TWO_PI;
+
+        // Smooth 2-cycle periodic micro-oscillation during hold (3.15s -> 9.15s = 6.0s)
+        const inHold = sec >= 3.15 && sec <= 9.15;
+        const holdU = inHold ? (sec - 3.15) / 6.0 : 0;
+        // Envelope ensures exact 0 at start and end of hold window
+        const holdEnv = inHold ? Math.sin(holdU * Math.PI) : 0;
+
+        // Compute each metric's head & tail arc fractions and displayed value
+        const states = METRICS.map((m) => {
+          const enterDur = 2.20;
+          const exitDur = 2.10;
+
+          const headP = sec < m.enter0 ? 0 : sec < m.enter0 + enterDur ? easeOutQuart((sec - m.enter0) / enterDur) : 1;
+          const tailP = sec < m.exit0 ? 0 : sec < m.exit0 + exitDur ? easeInOutQuart((sec - m.exit0) / exitDur) : 1;
+
+          const osc = holdEnv * 0.45 * Math.sin(holdU * TWO_PI * 2 + m.phase);
+          const targetFrac = (m.target + osc) / 100;
+
+          const headFrac = targetFrac * headP;
+          const tailFrac = targetFrac * tailP;
+          const spanFrac = Math.max(0, headFrac - tailFrac);
+          const dispVal = spanFrac * 100;
+
+          return { headFrac, tailFrac, spanFrac, dispVal };
+        });
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 Background
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Subtle Full-Frame Optical Corner Brackets & Minimal Lab Telemetry Anchors
+        drawCornerBrackets(SAFE_L, 160, SAFE_R - SAFE_L, LOGICAL_H - 320, 24, C_GRAPHITE, 1.5);
+
+        ctx.textBaseline = "middle";
+        // Top-Left Label
+        ctx.fillStyle = C_ORANGE;
+        ctx.fillRect(SAFE_L + 22, 186 - 5, 8, 10);
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 18px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("CAL // MODEL BENCHMARK DIAL", SAFE_L + 40, 187);
+
+        // Top-Right Status
+        const isCalibrated = sec >= 2.8 && sec < 9.4;
+        ctx.fillStyle = isCalibrated ? C_SAGE : C_PEWTER;
+        ctx.fillRect(SAFE_R - 166, 186 - 5, 10, 10);
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText(isCalibrated ? "CALIBRATED" : "SWEEPING", SAFE_R - 22, 187);
+
+        // Bottom-Left Ring Legend
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("R1 ACCURACY  ·  R2 EFFICIENCY  ·  R3 CONTEXT", SAFE_L + 22, LOGICAL_H - 186);
+
+        // Bottom-Right Scale Spec
+        ctx.textAlign = "right";
+        ctx.fillText("VERNIER 00—100%", SAFE_R - 22, LOGICAL_H - 186);
+
+        // 3. Outer Rotating 100-Tick Vernier Calibration Ring (Constant Linear 360° per 12s)
+        ctx.save();
+        ctx.translate(CX, CY);
+        ctx.rotate(vernierRot);
+
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(0, 0, R_VERNIER_IN, 0, TWO_PI);
+        ctx.stroke();
+
+        for (let i = 0; i < 100; i++) {
+          const ang = START_ANGLE + (i / 100) * TWO_PI;
+          const isMajor = i % 10 === 0;
+          const isMid = i % 5 === 0 && !isMajor;
+          const rIn = R_VERNIER_IN;
+          const rOut = isMajor ? R_VERNIER_OUT + 12 : isMid ? R_VERNIER_OUT + 4 : R_VERNIER_OUT - 4;
+
+          ctx.strokeStyle = isMajor ? C_PEWTER : C_GRAPHITE;
+          ctx.globalAlpha = isMajor ? 0.9 : isMid ? 0.65 : 0.45;
+          ctx.lineWidth = isMajor ? 1.75 : 1.1;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * rIn, Math.sin(ang) * rIn);
+          ctx.lineTo(Math.cos(ang) * rOut, Math.sin(ang) * rOut);
+          ctx.stroke();
+
+          if (isMajor) {
+            const lr = R_VERNIER_OUT + 30;
+            ctx.fillStyle = C_PEWTER;
+            ctx.globalAlpha = 0.78;
+            ctx.font = `500 14px ${FONT_MONO}`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(i).padStart(2, "0"), Math.cos(ang) * lr, Math.sin(ang) * lr);
+          }
+        }
+        ctx.restore();
+        ctx.globalAlpha = 1;
+
+        // 4. Stationary Cardinal Optical Datum Markers (12, 3, 6, 9 o'clock)
+        for (let c = 0; c < 4; c++) {
+          const ang = START_ANGLE + (c / 4) * TWO_PI;
+          const isTop = c === 0;
+          ctx.strokeStyle = isTop ? C_ORANGE : C_GRAPHITE;
+          ctx.lineWidth = isTop ? 2.5 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(CX + Math.cos(ang) * 462, CY + Math.sin(ang) * 462);
+          ctx.lineTo(CX + Math.cos(ang) * 488, CY + Math.sin(ang) * 488);
+          ctx.stroke();
+        }
+
+        // 5. Three Concentric Metric Arcs (R1 ACCURACY, R2 EFFICIENCY, R3 CONTEXT)
+        for (let i = 0; i < METRICS.length; i++) {
+          const m = METRICS[i];
+          const st = states[i];
+
+          // Base unlit guide track
+          ctx.strokeStyle = C_GRAPHITE_DIM;
+          ctx.lineWidth = 10;
+          ctx.beginPath();
+          ctx.arc(CX, CY, m.r, 0, TWO_PI);
+          ctx.stroke();
+
+          // Subtle inner hairline beside each track
+          ctx.strokeStyle = C_GRAPHITE_DIM;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(CX, CY, m.r - 12, 0, TWO_PI);
+          ctx.stroke();
+
+          // Active Arc Line Drawing + Tail Catch-Up
+          if (st.spanFrac > 0.002) {
+            const a0 = START_ANGLE + st.tailFrac * TWO_PI;
+            const a1 = START_ANGLE + st.headFrac * TWO_PI;
+
+            ctx.strokeStyle = m.color;
+            ctx.lineWidth = 10;
+            ctx.lineCap = "butt";
+            ctx.beginPath();
+            ctx.arc(CX, CY, m.r, a0, a1);
+            ctx.stroke();
+
+            // Crisp live head datum node
+            const hx = CX + Math.cos(a1) * m.r;
+            const hy = CY + Math.sin(a1) * m.r;
+            ctx.save();
+            ctx.translate(hx, hy);
+            ctx.rotate(a1);
+            ctx.fillStyle = C_CHALK;
+            ctx.fillRect(-3, -9, 6, 18);
+            ctx.restore();
+          }
+        }
+
+        // 6. Inner Optical Reticle Circle & Center Hero Readout
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(CX, CY, R_INNER_RETICLE, 0, TWO_PI);
+        ctx.stroke();
+
+        // 4 subtle inner crosshair ticks
+        for (let c = 0; c < 4; c++) {
+          const ang = START_ANGLE + (c / 4) * TWO_PI;
+          ctx.strokeStyle = C_GRAPHITE;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(CX + Math.cos(ang) * (R_INNER_RETICLE - 12), CY + Math.sin(ang) * (R_INNER_RETICLE - 12));
+          ctx.lineTo(CX + Math.cos(ang) * R_INNER_RETICLE, CY + Math.sin(ang) * R_INNER_RETICLE);
+          ctx.stroke();
+        }
+
+        // Center Top Tag: EVAL // ACCURACY
+        ctx.fillStyle = C_ORANGE;
+        ctx.fillRect(CX - 108, CY - 96, 6, 18);
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("EVAL // ACCURACY", CX - 92, CY - 87);
+
+        // Hero Percentage Readout (optically centered tabular monospace)
+        const accStr = `${states[0].dispVal.toFixed(1)}%`;
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 84px ${FONT_MONO}`;
+        drawTabularText(accStr, CX, CY + 2, 52, "center");
+
+        // Center divider hairline + Safety Orange datum tick
+        ctx.strokeStyle = C_GRAPHITE;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(CX - 150, CY + 66);
+        ctx.lineTo(CX + 150, CY + 66);
+        ctx.stroke();
+
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(CX - 20, CY + 66);
+        ctx.lineTo(CX + 20, CY + 66);
+        ctx.stroke();
+
+        // Bottom 3-Metric Compact Readout Row inside Center Core
+        const subY = CY + 106;
+        const cols = [
+          { label: "ACC", val: states[0].dispVal, col: C_CHALK,  x: CX - 118 },
+          { label: "EFF", val: states[1].dispVal, col: C_PEWTER, x: CX },
+          { label: "CTX", val: states[2].dispVal, col: C_ORANGE, x: CX + 118 }
+        ];
+        for (const item of cols) {
+          ctx.fillStyle = C_PEWTER;
+          ctx.font = `500 13px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.fillText(item.label, item.x, subY - 12);
+
+          ctx.fillStyle = item.col;
+          ctx.font = `600 18px ${FONT_MONO}`;
+          ctx.fillText(`${item.val.toFixed(1)}%`, item.x, subY + 12);
+        }
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

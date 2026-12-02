@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Studio Channel Strip Fader Mute & Solo</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Fader cap & keycap face
+      const C_STONE      = "#E5E3DC"; // Recessed bays & wells
+      const C_STONE_DEEP = "#D4D1C7"; // Fader groove & inactive VU bar
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, ticks & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks & inactive LEDs
+      const C_VERMILION  = "#E63B2E"; // Mute & peak accent
+      const C_COBALT     = "#2563EB"; // Solo & upper-nominal accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered 3-channel mixer console in 2560x1440 with generous safe margins
+      const MOD_W = 960;
+      const MOD_H = 980;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 800
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 230
+      const MOD_R = 34;
+      const PAD_X = 40;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Pure integer-harmonic periodic signal envelope for each channel (100% seamless at t=0 and t=10)
+      function sampleChannelSignal(chIdx, phase) {
+        if (chIdx === 0) {
+          const s = 0.56 + 0.22 * Math.sin(phase * 3 + 0.3) + 0.14 * Math.cos(phase * 7 - 0.5) + 0.08 * Math.sin(phase * 11);
+          return clamp01(s);
+        } else if (chIdx === 1) {
+          const s = 0.60 + 0.20 * Math.cos(phase * 4 - 0.4) + 0.14 * Math.sin(phase * 6 + 0.8) + 0.09 * Math.cos(phase * 10 + 0.2);
+          return clamp01(s);
+        } else {
+          const s = 0.50 + 0.21 * Math.sin(phase * 2 + 1.1) + 0.15 * Math.cos(phase * 5 + 0.6) + 0.08 * Math.sin(phase * 9 - 0.4);
+          return clamp01(s);
+        }
+      }
+
+      function computeState(sec, phase) {
+        // Base fader positions [0..1] (0.65 ~ 0.0 dB)
+        const faders = [0.62, 0.56, 0.52];
+
+        // CH 02 fader push up (0.8s -> 2.1s), hold, smooth return (8.2s -> 9.55s)
+        if (sec >= 0.8 && sec < 8.2) {
+          const up = easeOutStrong(seg(sec, 0.8, 2.1));
+          faders[1] = 0.56 + 0.30 * up;
+        } else if (sec >= 8.2 && sec < 9.55) {
+          const dn = easeInOutStrong(seg(sec, 8.2, 9.55));
+          faders[1] = 0.86 - 0.30 * dn;
+        }
+
+        // CH 02 SOLO latch: 2.65s -> 5.15s
+        const soloOn = easeOutStrong(seg(sec, 2.65, 2.85)) * (1 - easeOutStrong(seg(sec, 5.05, 5.32)));
+        const soloPress = Math.sin(seg(sec, 2.58, 2.82) * Math.PI) + Math.sin(seg(sec, 4.98, 5.22) * Math.PI);
+
+        // CH 01 MUTE latch: 5.85s -> 7.75s
+        const muteOn = easeOutStrong(seg(sec, 5.85, 6.05)) * (1 - easeOutStrong(seg(sec, 7.60, 7.88)));
+        const mutePress = Math.sin(seg(sec, 5.78, 6.02) * Math.PI) + Math.sin(seg(sec, 7.53, 7.77) * Math.PI);
+
+        // Per-channel active audit gain (smooth crossfade when solo'd out or muted)
+        const activeGains = [
+          (1 - soloOn) * (1 - muteOn), // CH 01 dimmed by CH 02 solo OR its own mute
+          1.0,                         // CH 02 always active
+          (1 - soloOn)                 // CH 03 dimmed by CH 02 solo
+        ];
+
+        const levels = [0, 1, 2].map((i) => {
+          const raw = sampleChannelSignal(i, phase);
+          const faderBoost = 0.35 + faders[i] * 0.78;
+          return clamp01(raw * faderBoost * activeGains[i]);
+        });
+
+        // Slight peak-hold (max of current and recent deterministic sample)
+        const peaks = [0, 1, 2].map((i) => {
+          const pPrev = (phase - 0.14 + TWO_PI) % TWO_PI;
+          const rawPrev = sampleChannelSignal(i, pPrev);
+          const faderBoost = 0.35 + faders[i] * 0.78;
+          return Math.max(levels[i], clamp01(rawPrev * faderBoost * activeGains[i]));
+        });
+
+        return {
+          faders,
+          soloOn,
+          soloPress: clamp01(soloPress),
+          muteOn,
+          mutePress: clamp01(mutePress),
+          activeGains,
+          levels,
+          peaks
+        };
+      }
+
+      // Format fader [0..1] into studio dB (-24.0 to +6.0 dB)
+      function faderToDbStr(val) {
+        const db = -18.0 + val * 24.0;
+        const r = Math.round(db * 10) / 10;
+        if (Math.abs(r) < 0.05) return " 0.0";
+        return (r > 0 ? "+" : "-") + Math.abs(r).toFixed(1);
+      }
+
+      function drawButton(x, y, w, h, label, activeAmt, pressAmt, activeColor) {
+        ctx.save();
+        const scale = 1 - pressAmt * 0.065;
+        const pressOffsetY = pressAmt * 2.5;
+        ctx.translate(x + w / 2, y + h / 2 + pressOffsetY);
+        ctx.scale(scale, scale);
+        ctx.translate(-(x + w / 2), -(y + h / 2));
+
+        roundRectPath(x, y, w, h, 10);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        if (activeAmt > 0.01) {
+          ctx.globalAlpha = activeAmt;
+          ctx.fillStyle = activeColor;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = activeAmt > 0.5 ? C_CHARCOAL : C_HAIRLINE;
+        ctx.stroke();
+
+        // Top micro-LED dot inside keycap (Origin-aware indicator)
+        ctx.beginPath();
+        ctx.arc(x + w / 2, y + 12, 3.2, 0, TWO_PI);
+        ctx.fillStyle = activeAmt > 0.5 ? C_ALABASTER : C_SLATE_DIM;
+        ctx.fill();
+
+        ctx.font = `700 18px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = activeAmt > 0.5 ? C_ALABASTER : C_CHARCOAL;
+        ctx.fillText(label, x + w / 2, y + h / 2 + 6);
+        ctx.restore();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec, phase);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Pure solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.soloOn > 0.4 ? C_COBALT : (st.muteOn > 0.4 ? C_VERMILION : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("CHANNEL MIXER", ledX + 22, headY + 1);
+
+        // Right status mode pill
+        const modeW = 166;
+        const modeH = 34;
+        const modeX = MOD_X + MOD_W - PAD_X - modeW;
+        const modeY = headY - modeH / 2;
+
+        let modeLabel = "3-CH BUS";
+        let modeBg = C_STONE;
+        let modeTxt = C_SLATE;
+        let modeBorder = C_HAIRLINE;
+        if (st.soloOn > 0.5) {
+          modeLabel = "SOLO · CH 02";
+          modeBg = C_COBALT;
+          modeTxt = C_ALABASTER;
+          modeBorder = C_COBALT;
+        } else if (st.muteOn > 0.5) {
+          modeLabel = "MUTE · CH 01";
+          modeBg = C_VERMILION;
+          modeTxt = C_ALABASTER;
+          modeBorder = C_VERMILION;
+        }
+
+        roundRectPath(modeX, modeY, modeW, modeH, modeH / 2);
+        ctx.fillStyle = modeBg;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = modeBorder;
+        ctx.stroke();
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = modeTxt;
+        ctx.fillText(modeLabel, modeX + modeW / 2, headY + 1);
+
+        // 48 kHz micro-tag left of mode pill
+        const srW = 86;
+        const srX = modeX - srW - 12;
+        roundRectPath(srX, modeY, srW, modeH, 8);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("48 KHZ", srX + srW / 2, headY + 1);
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. THREE VERTICAL CHANNEL STRIPS
+        const stripsTop = MOD_Y + 122;
+        const stripsH = MOD_H - 160;
+        const totalW = MOD_W - PAD_X * 2;
+        const gap = 22;
+        const chW = (totalW - gap * 2) / 3; // 278.67px each
+
+        const CH_NAMES = ["CH 01", "CH 02", "CH 03"];
+        const CH_ROLES = ["VOX", "LEAD", "AMB"];
+
+        for (let i = 0; i < 3; i++) {
+          const cx = MOD_X + PAD_X + i * (chW + gap);
+          const cy = stripsTop;
+          const isSoloed = i === 1 && st.soloOn > 0.5;
+          const isMuted = i === 0 && st.muteOn > 0.5;
+          const dimFactor = 1 - st.activeGains[i]; // 0 = full active, 1 = muted/dimmed
+
+          // Channel bay housing
+          roundRectPath(cx, cy, chW, stripsH, 20);
+          ctx.fillStyle = isSoloed ? "#ECEEF6" : C_STONE;
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = isSoloed ? C_COBALT : (isMuted ? C_VERMILION : C_HAIRLINE);
+          ctx.stroke();
+
+          // Channel Header Row
+          const chHeadY = cy + 36;
+          ctx.font = `700 18px ${FONT_MONO}`;
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = dimFactor > 0.5 ? C_SLATE : C_CHARCOAL;
+          ctx.fillText(CH_NAMES[i], cx + 22, chHeadY);
+
+          ctx.font = `600 13px ${FONT_MONO}`;
+          ctx.textAlign = "right";
+          ctx.fillStyle = C_SLATE;
+          ctx.fillText(CH_ROLES[i], cx + chW - 42, chHeadY);
+
+          // Live signal LED
+          ctx.beginPath();
+          ctx.arc(cx + chW - 24, chHeadY, 5.5, 0, TWO_PI);
+          ctx.fillStyle = isMuted ? C_VERMILION : (isSoloed ? C_COBALT : (dimFactor > 0.5 ? C_SLATE_DIM : C_CHARCOAL));
+          ctx.fill();
+
+          // S (Solo) & M (Mute) Tactile Buttons
+          const btnY = cy + 66;
+          const btnH = 54;
+          const btnW = (chW - 44 - 14) / 2;
+          const sActive = i === 1 ? st.soloOn : 0;
+          const sPress  = i === 1 ? st.soloPress : 0;
+          const mActive = i === 0 ? st.muteOn : 0;
+          const mPress  = i === 0 ? st.mutePress : 0;
+
+          drawButton(cx + 22, btnY, btnW, btnH, "S", sActive, sPress, C_COBALT);
+          drawButton(cx + 22 + btnW + 14, btnY, btnW, btnH, "M", mActive, mPress, C_VERMILION);
+
+          // Fader & VU Meter Area
+          const ctrlTop = cy + 154;
+          const ctrlH = 540;
+          const ctrlBot = ctrlTop + ctrlH;
+
+          // Fader rail X & VU meter X
+          const faderX = cx + 88;
+          const vuX = cx + chW - 76;
+
+          // Precision dB scale ticks along left side of fader
+          const scaleLabels = [
+            { pos: 1.0,  lbl: "+6" },
+            { pos: 0.75, lbl: " 0" },
+            { pos: 0.50, lbl: "-6" },
+            { pos: 0.25, lbl: "-12" },
+            { pos: 0.0,  lbl: "-18" }
+          ];
+          ctx.font = `500 12px ${FONT_MONO}`;
+          ctx.textAlign = "right";
+          ctx.textBaseline = "middle";
+
+          for (let t = 0; t <= 20; t++) {
+            const frac = t / 20;
+            const ty = ctrlBot - frac * ctrlH;
+            const isMajor = t % 5 === 0;
+            ctx.beginPath();
+            ctx.moveTo(faderX - 24, ty);
+            ctx.lineTo(faderX - (isMajor ? 36 : 30), ty);
+            ctx.lineWidth = isMajor ? 1.8 : 1.2;
+            ctx.strokeStyle = isMajor ? C_SLATE : C_SLATE_DIM;
+            ctx.stroke();
+          }
+
+          for (const sl of scaleLabels) {
+            const ty = ctrlBot - sl.pos * ctrlH;
+            ctx.fillStyle = C_SLATE;
+            ctx.fillText(sl.lbl, faderX - 42, ty);
+          }
+
+          // Machined vertical fader slot
+          roundRectPath(faderX - 6, ctrlTop - 6, 12, ctrlH + 12, 6);
+          ctx.fillStyle = C_STONE_DEEP;
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = C_HAIRLINE;
+          ctx.stroke();
+
+          // Filled lower portion of fader track (subtle active indicator)
+          const fPos = st.faders[i];
+          const capY = ctrlBot - fPos * ctrlH;
+          roundRectPath(faderX - 3, capY, 6, ctrlBot - capY + 4, 3);
+          ctx.fillStyle = dimFactor > 0.5 ? C_SLATE_DIM : (isSoloed ? C_COBALT : C_CHARCOAL);
+          ctx.fill();
+
+          // Tactile Braun/TE Fader Cap
+          const capW = 64;
+          const capH = 42;
+          roundRectPath(faderX - capW / 2, capY - capH / 2, capW, capH, 8);
+          ctx.fillStyle = C_PAPER;
+          ctx.fill();
+          ctx.lineWidth = 2.6;
+          ctx.strokeStyle = dimFactor > 0.5 ? C_SLATE : C_CHARCOAL;
+          ctx.stroke();
+
+          // Center datum bar & grip grooves on fader cap
+          ctx.beginPath();
+          ctx.moveTo(faderX - capW / 2 + 10, capY);
+          ctx.lineTo(faderX + capW / 2 - 10, capY);
+          ctx.lineWidth = 3.2;
+          ctx.strokeStyle = isMuted ? C_VERMILION : (isSoloed ? C_COBALT : C_CHARCOAL);
+          ctx.stroke();
+
+          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = C_HAIRLINE;
+          for (const dy of [-9, 9]) {
+            ctx.beginPath();
+            ctx.moveTo(faderX - capW / 2 + 14, capY + dy);
+            ctx.lineTo(faderX + capW / 2 - 14, capY + dy);
+            ctx.stroke();
+          }
+
+          // 16-Segment Vertical LED VU Meter
+          const SEG_COUNT = 16;
+          const segGap = 6;
+          const segH = (ctrlH - segGap * (SEG_COUNT - 1)) / SEG_COUNT;
+          const segW = 38;
+
+          // Meter recessed well
+          roundRectPath(vuX - 8, ctrlTop - 10, segW + 16, ctrlH + 20, 10);
+          ctx.fillStyle = "#DCD9D0";
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = C_HAIRLINE;
+          ctx.stroke();
+
+          const litCount = Math.round(st.levels[i] * SEG_COUNT);
+          const peakIdx = Math.min(SEG_COUNT - 1, Math.floor(st.peaks[i] * SEG_COUNT));
+
+          for (let s = 0; s < SEG_COUNT; s++) {
+            const sy = ctrlBot - (s + 1) * segH - s * segGap;
+            const isLit = s < litCount;
+            const isPeakHold = st.peaks[i] > 0.08 && s === peakIdx;
+
+            let segColor = "#CBC8BE";
+            if (isLit || isPeakHold) {
+              if (s >= 14) segColor = C_VERMILION;
+              else if (s >= 11) segColor = C_COBALT;
+              else segColor = C_CHARCOAL;
+            }
+
+            roundRectPath(vuX, sy, segW, segH, 4);
+            ctx.fillStyle = segColor;
+            ctx.fill();
+          }
+
+          // Channel Footer Recessed dB Pill
+          const footY = cy + stripsH - 68;
+          const footH = 44;
+          roundRectPath(cx + 22, footY, chW - 44, footH, 10);
+          ctx.fillStyle = C_ALABASTER;
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = C_HAIRLINE;
+          ctx.stroke();
+
+          ctx.font = `600 18px ${FONT_MONO}`;
+          ctx.textBaseline = "middle";
+          if (isMuted) {
+            ctx.fillStyle = C_VERMILION;
+            ctx.textAlign = "center";
+            ctx.fillText("MUTED", cx + chW / 2, footY + footH / 2 + 1);
+          } else {
+            ctx.fillStyle = dimFactor > 0.5 ? C_SLATE_DIM : (isSoloed ? C_COBALT : C_CHARCOAL);
+            const dbTxt = faderToDbStr(fPos) + " dB";
+            drawTabularText(dbTxt, cx + chW / 2, footY + footH / 2 + 1, 12.2, "center");
+          }
+        }
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

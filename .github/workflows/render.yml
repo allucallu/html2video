@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       asset:
-        description: 'Target render: "all" (seluruh aset di folder assets/), atau nama file / kata kunci pencarian spesifik'
+        description: 'Target render: "all" (25 aset), "ai" (10 aset AI), "ai-telemetry" (5 HUD AI), "ai-elements" (5 elemen AI), "creator" (15 aset Creator UI), "creator-v1" / "creator-v2" / "creator-v3", atau nama file spesifik'
         required: false
         default: 'all'
       duration:
@@ -52,6 +52,20 @@ jobs:
           if [ -z "$ASSET_INPUT" ] || [ "$ASSET_INPUT" = "all" ]; then
             # Ambil seluruh file .html di folder assets/
             FILES=$(find assets -maxdepth 1 -name "*.html" -type f | sort)
+          elif [ "$ASSET_INPUT" = "ai" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Token*" -o -name "*GPU Cluster*" -o -name "*Agent Pipeline*" -o -name "*Benchmark*" -o -name "*Inference Waveform*" -o -name "*Reasoning*" -o -name "*Attention Matrix*" -o -name "*Callout Pin*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "ai-telemetry" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Oscilloscope*" -o -name "*GPU Cluster*" -o -name "*Lower-Third HUD*" -o -name "*Agent Pipeline*" -o -name "*Benchmark*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "ai-elements" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Standalone*" -o -name "*Isolated*" -o -name "*Single *" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "creator" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Timeline Trim*" -o -name "*Rotary Detent*" -o -name "*Keyframe Bezier*" -o -name "*Channel Strip*" -o -name "*Transport Control*" -o -name "*Color Grading*" -o -name "*Layer Stack*" -o -name "*Export Queue*" -o -name "*Parametric EQ*" -o -name "*Camera Focus*" -o -name "*Split-Screen*" -o -name "*Aspect Ratio*" -o -name "*Speed Ramp*" -o -name "*Audio Compressor*" -o -name "*Beat Grid*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "creator-v1" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Timeline Trim*" -o -name "*Rotary Detent*" -o -name "*Keyframe Bezier*" -o -name "*Channel Strip*" -o -name "*Transport Control*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "creator-v2" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Color Grading*" -o -name "*Layer Stack*" -o -name "*Export Queue*" -o -name "*Parametric EQ*" -o -name "*Camera Focus*" \) -type f | sort)
+          elif [ "$ASSET_INPUT" = "creator-v3" ]; then
+            FILES=$(find assets -maxdepth 1 \( -name "*Split-Screen*" -o -name "*Aspect Ratio*" -o -name "*Speed Ramp*" -o -name "*Audio Compressor*" -o -name "*Beat Grid*" \) -type f | sort)
           else
             # Single asset atau pola kustom
             if [ -f "$ASSET_INPUT" ]; then

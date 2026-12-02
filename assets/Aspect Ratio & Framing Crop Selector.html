@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aspect Ratio & Framing Crop Selector</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Active crop frame interior
+      const C_STONE      = "#E5E3DC"; // Recessed viewfinder canvas
+      const C_STONE_DEEP = "#D4D1C7"; // Calibration dots
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_GRID       = "#E1DFD7"; // Rule-of-thirds guides
+      const C_CHARCOAL   = "#18181A"; // Primary strokes & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Center subject reticle
+      const C_COBALT     = "#2563EB"; // Active morph & crop handles
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 12.0; // 3 cycles x 4s exact seamless loop
+
+      // Centered framing console in 2560x1440 with generous safe margins
+      const MOD_W = 1320;
+      const MOD_H = 920;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 620
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 260
+      const MOD_R = 34;
+      const PAD_X = 42;
+
+      // Recessed viewfinder bay
+      const BAY_X = MOD_X + PAD_X;
+      const BAY_Y = MOD_Y + 122;
+      const BAY_W = MOD_W - PAD_X * 2; // 1236
+      const BAY_H = MOD_H - 164;       // 756
+      const BAY_CX = BAY_X + BAY_W / 2;
+      const BAY_CY = BAY_Y + BAY_H / 2;
+
+      const RATIOS = [
+        { label: "16:9", tag: "16:9 · LANDSCAPE", w: 960, h: 540, pxW: 3840, pxH: 2160 },
+        { label: "9:16", tag: "9:16 · VERTICAL",  w: 360, h: 640, pxW: 1080, pxH: 1920 },
+        { label: "1:1",  tag: "1:1 · SQUARE",     w: 560, h: 560, pxW: 2160, pxH: 2160 }
+      ];
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      function computeState(sec) {
+        const cycleDur = 4.0;
+        const cIdx = Math.floor(sec / cycleDur) % 3;
+        const nIdx = (cIdx + 1) % 3;
+        const lt = sec - cIdx * cycleDur; // 0..4.0
+
+        const cur = RATIOS[cIdx];
+        const nxt = RATIOS[nIdx];
+
+        // Morph window: 2.45s -> 3.65s
+        const morphRaw = seg(lt, 2.45, 3.65);
+        const morphU = easeInOutStrong(morphRaw);
+        const isMorphing = Math.sin(morphRaw * Math.PI);
+
+        const w = lerp(cur.w, nxt.w, morphU);
+        const h = lerp(cur.h, nxt.h, morphU);
+        const pxW = Math.round(lerp(cur.pxW, nxt.pxW, morphU));
+        const pxH = Math.round(lerp(cur.pxH, nxt.pxH, morphU));
+
+        // Continuous tab pill position (wraps cleanly from 2 -> 0)
+        const tabPos = lerp(cIdx, nIdx, morphU);
+        const activeIdx = morphU > 0.5 ? nIdx : cIdx;
+
+        return {
+          w, h, pxW, pxH,
+          tabPos,
+          activeIdx,
+          isMorphing,
+          tag: RATIOS[activeIdx].tag
+        };
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.isMorphing > 0.2 ? C_COBALT : C_CHARCOAL;
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("CROP / RATIO", ledX + 22, headY + 1);
+
+        // Segmented Ratio Selector (16:9 | 9:16 | 1:1)
+        const segW = 282;
+        const segH = 42;
+        const segX = MOD_X + MOD_W / 2 - segW / 2;
+        const segY = headY - segH / 2;
+        const tabW = (segW - 8) / 3;
+
+        roundRectPath(segX, segY, segW, segH, 12);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Sliding active pill
+        const pillX = segX + 4 + st.tabPos * tabW;
+        roundRectPath(pillX, segY + 4, tabW, segH - 8, 9);
+        ctx.fillStyle = st.isMorphing > 0.25 ? C_COBALT : C_CHARCOAL;
+        ctx.fill();
+
+        ctx.font = `600 14px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (let i = 0; i < 3; i++) {
+          const isAct = i === st.activeIdx;
+          ctx.fillStyle = isAct ? C_ALABASTER : C_SLATE;
+          ctx.fillText(RATIOS[i].label, segX + 4 + i * tabW + tabW / 2, headY + 1);
+        }
+
+        // Right-aligned live tabular pixel resolution LCD well
+        const resW = 228;
+        const resH = 42;
+        const resX = MOD_X + MOD_W - PAD_X - resW;
+        const resY = headY - resH / 2;
+        roundRectPath(resX, resY, resW, resH, 10);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = st.isMorphing > 0.2 ? C_COBALT : C_HAIRLINE;
+        ctx.stroke();
+
+        const resStr = `${st.pxW} × ${st.pxH}`;
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.fillStyle = st.isMorphing > 0.2 ? C_COBALT : C_CHARCOAL;
+        drawTabularText(resStr, resX + resW / 2, headY + 1, 12.2, "center");
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. RECESSED VIEWFINDER CANVAS BAY
+        roundRectPath(BAY_X, BAY_Y, BAY_W, BAY_H, 20);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Subtle calibration dot-grid across recessed canvas
+        ctx.fillStyle = "#CFCBC0";
+        for (let gx = BAY_X + 36; gx < BAY_X + BAY_W - 20; gx += 36) {
+          for (let gy = BAY_Y + 36; gy < BAY_Y + BAY_H - 20; gy += 36) {
+            ctx.beginPath();
+            ctx.arc(gx, gy, 1.8, 0, TWO_PI);
+            ctx.fill();
+          }
+        }
+
+        // 5. MORPHING ACTIVE CROP FRAME (Continuity transition / Layout animation)
+        const fx = BAY_CX - st.w / 2;
+        const fy = BAY_CY - st.h / 2;
+
+        // Crisp paper interior of active frame
+        ctx.fillStyle = C_PAPER;
+        ctx.fillRect(fx, fy, st.w, st.h);
+
+        // Rule-of-thirds internal guide lines
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = C_GRID;
+        for (let k = 1; k <= 2; k++) {
+          const vx = fx + (st.w * k) / 3;
+          const hy = fy + (st.h * k) / 3;
+          ctx.beginPath();
+          ctx.moveTo(vx, fy); ctx.lineTo(vx, fy + st.h);
+          ctx.moveTo(fx, hy); ctx.lineTo(fx + st.w, hy);
+          ctx.stroke();
+        }
+
+        // Subtle centered optical subject reticle inside crop frame
+        ctx.beginPath();
+        ctx.arc(BAY_CX, BAY_CY, 56, 0, TWO_PI);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#DCD9D0";
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(BAY_CX - 16, BAY_CY); ctx.lineTo(BAY_CX + 16, BAY_CY);
+        ctx.moveTo(BAY_CX, BAY_CY - 16); ctx.lineTo(BAY_CX, BAY_CY + 16);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = C_VERMILION;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(BAY_CX, BAY_CY, 5, 0, TWO_PI);
+        ctx.fillStyle = C_VERMILION;
+        ctx.fill();
+
+        // Active frame crisp outer border
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = st.isMorphing > 0.2 ? C_COBALT : C_CHARCOAL;
+        ctx.strokeRect(fx, fy, st.w, st.h);
+
+        // 4 Machined L-shaped Corner Crop Handles
+        const cl = 26;
+        const cCol = st.isMorphing > 0.2 ? C_COBALT : C_CHARCOAL;
+        ctx.lineWidth = 5.5;
+        ctx.lineCap = "square";
+        ctx.strokeStyle = cCol;
+
+        // Top-left
+        ctx.beginPath();
+        ctx.moveTo(fx, fy + cl); ctx.lineTo(fx, fy); ctx.lineTo(fx + cl, fy);
+        // Top-right
+        ctx.moveTo(fx + st.w - cl, fy); ctx.lineTo(fx + st.w, fy); ctx.lineTo(fx + st.w, fy + cl);
+        // Bottom-left
+        ctx.moveTo(fx, fy + st.h - cl); ctx.lineTo(fx, fy + st.h); ctx.lineTo(fx + cl, fy + st.h);
+        // Bottom-right
+        ctx.moveTo(fx + st.w - cl, fy + st.h); ctx.lineTo(fx + st.w, fy + st.h); ctx.lineTo(fx + st.w, fy + st.h - cl);
+        ctx.stroke();
+
+        // Bottom-center floating ratio badge inside crop frame
+        const tagW = 186;
+        const tagH = 34;
+        const tagX = BAY_CX - tagW / 2;
+        const tagY = fy + st.h - tagH - 18;
+
+        roundRectPath(tagX, tagY, tagW, tagH, 10);
+        ctx.fillStyle = st.isMorphing > 0.25 ? C_COBALT : C_CHARCOAL;
+        ctx.fill();
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fillText(st.tag, BAY_CX, tagY + tagH / 2 + 1);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Speed Ramp & Time-Remap Curve Module</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Graph surface
+      const C_STONE      = "#E5E3DC"; // Recessed bays & wells
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_GRID       = "#E7E5DE"; // Calibration grid
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, curve & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Slow-mo zone & tracer accent
+      const C_COBALT     = "#2563EB"; // Fast-forward 400% zone accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered speed-ramp hardware console in 2560x1440 with generous safe margins
+      const MOD_W = 1560;
+      const MOD_H = 650;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 500
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 395
+      const MOD_R = 34;
+      const PAD_X = 42;
+
+      // Graph bay geometry
+      const GRAPH_X = MOD_X + PAD_X + 64;
+      const GRAPH_Y = MOD_Y + 134;
+      const GRAPH_W = MOD_W - PAD_X * 2 - 74; // 1402
+      const GRAPH_H = 382;
+      const STRIP_Y = GRAPH_Y + GRAPH_H + 18;
+      const STRIP_H = 54;
+
+      // Smoothstep helper for optical-flow ramp shoulders
+      function smoothstep(edge0, edge1, x) {
+        const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+        return t * t * (3 - 2 * t);
+      }
+
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Speed multiplier curve S(x) for x in [0..1]: 1.0x -> 4.0x -> 0.25x -> 1.0x
+      function evalSpeed(x) {
+        if (x < 0.14) return 1.0;
+        if (x < 0.24) return 1.0 + 3.0 * smoothstep(0.14, 0.24, x);
+        if (x < 0.42) return 4.0;
+        if (x < 0.54) return 4.0 - 3.75 * smoothstep(0.42, 0.54, x);
+        if (x < 0.78) return 0.25;
+        if (x < 0.88) return 0.25 + 0.75 * smoothstep(0.78, 0.88, x);
+        return 1.0;
+      }
+
+      // Map speed (0.25x .. 4.0x) to visual Y using log2 scale so 0.25x, 1.0x, 2.0x, 4.0x are evenly spaced!
+      function speedToY(speed) {
+        const logVal = Math.log2(Math.max(0.25, Math.min(4.0, speed))); // -2 .. +2
+        const norm = (logVal + 2.0) / 4.0; // 0 (0.25x) .. 0.5 (1.0x) .. 1.0 (4.0x)
+        return GRAPH_Y + GRAPH_H - 34 - norm * (GRAPH_H - 68);
+      }
+
+      const BASE_Y = speedToY(1.0); // Exact 100% baseline Y
+
+      // Pre-integrate true time-remapped playhead lookup table so playhead physically accelerates at 4x and slows at 0.25x!
+      const LUT_N = 400;
+      const timeLut = new Float64Array(LUT_N + 1);
+      {
+        let acc = 0;
+        timeLut[0] = 0;
+        for (let i = 1; i <= LUT_N; i++) {
+          const x = (i - 0.5) / LUT_N;
+          // Time spent per unit dx is inversely proportional to perceptual speed (clamped for crisp pacing)
+          const spd = evalSpeed(x);
+          const dt = 1.0 / Math.pow(spd, 0.65);
+          acc += dt;
+          timeLut[i] = acc;
+        }
+        for (let i = 0; i <= LUT_N; i++) timeLut[i] /= acc;
+      }
+
+      function lookupPlayheadX(uTime) {
+        if (uTime <= 0) return 0;
+        if (uTime >= 1) return 1;
+        // Binary search timeLut for exact x
+        let lo = 0, hi = LUT_N;
+        while (lo < hi - 1) {
+          const mid = (lo + hi) >> 1;
+          if (timeLut[mid] <= uTime) lo = mid;
+          else hi = mid;
+        }
+        const t0 = timeLut[lo], t1 = timeLut[hi];
+        const f = t1 > t0 ? (uTime - t0) / (t1 - t0) : 0;
+        return (lo + f) / LUT_N;
+      }
+
+      function computeState(sec) {
+        let phX = 0.04;
+        let isResetting = 0;
+
+        if (sec >= 0.40 && sec < 7.90) {
+          const u = seg(sec, 0.40, 7.90);
+          phX = 0.04 + 0.92 * lookupPlayheadX(u);
+        } else if (sec >= 7.90 && sec < 9.55) {
+          const ru = easeInOutStrong(seg(sec, 7.90, 9.55));
+          phX = 0.96 - 0.92 * ru;
+          isResetting = Math.sin(seg(sec, 7.90, 9.55) * Math.PI);
+        } else {
+          phX = 0.04;
+        }
+
+        const speed = evalSpeed(phX);
+        // Zone: 0 = NORMAL, 1 = FAST (>1.35x), 2 = SLOW-MO (<0.75x)
+        let zone = 0;
+        if (speed > 1.35) zone = 1;
+        else if (speed < 0.75) zone = 2;
+
+        return { phX, speed, zone, isResetting };
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+        const zoneColor = st.zone === 1 ? C_COBALT : (st.zone === 2 ? C_VERMILION : C_CHARCOAL);
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = zoneColor;
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("TIME REMAP", ledX + 22, headY + 1);
+
+        // Vertical divider
+        ctx.beginPath();
+        ctx.moveTo(ledX + 190, headY - 14);
+        ctx.lineTo(ledX + 190, headY + 14);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // 3 Velocity Zone Pills: NORMAL | FAST 400% | SLOW-MO 25%
+        const pills = [
+          { z: 0, lbl: "NORMAL · 100%", w: 146, col: C_CHARCOAL },
+          { z: 1, lbl: "FAST · 400%",   w: 132, col: C_COBALT   },
+          { z: 2, lbl: "SLOW-MO · 25%", w: 146, col: C_VERMILION }
+        ];
+        let pxCursor = ledX + 210;
+        for (const p of pills) {
+          const isAct = st.zone === p.z && st.isResetting < 0.3;
+          roundRectPath(pxCursor, headY - 17, p.w, 34, 17);
+          ctx.fillStyle = isAct ? p.col : C_STONE;
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = isAct ? p.col : C_HAIRLINE;
+          ctx.stroke();
+
+          ctx.font = `600 12px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = isAct ? C_ALABASTER : C_SLATE;
+          ctx.fillText(p.lbl, pxCursor + p.w / 2, headY + 1);
+          pxCursor += p.w + 10;
+        }
+
+        // Right-aligned live tabular SPEED multiplier LCD well
+        const lcdW = 224;
+        const lcdH = 44;
+        const lcdX = MOD_X + MOD_W - PAD_X - lcdW;
+        const lcdY = headY - lcdH / 2;
+        roundRectPath(lcdX, lcdY, lcdW, lcdH, 10);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = st.zone !== 0 ? zoneColor : C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("SPEED", lcdX + 18, headY + 1);
+
+        const spdStr = st.speed.toFixed(2) + "×";
+        ctx.font = `600 22px ${FONT_MONO}`;
+        ctx.fillStyle = zoneColor;
+        drawTabularText(spdStr, lcdX + lcdW - 20, headY + 1, 14.5, "right");
+
+        // Header divider rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. RECESSED SPEED-RAMP GRAPH BAY
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H, 18);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Clip inside graph bay
+        ctx.save();
+        roundRectPath(GRAPH_X, GRAPH_Y, GRAPH_W, GRAPH_H, 18);
+        ctx.clip();
+
+        // Vertical grid lines
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = C_GRID;
+        for (let c = 1; c < 10; c++) {
+          const x = GRAPH_X + (c / 10) * GRAPH_W;
+          ctx.beginPath();
+          ctx.moveTo(x, GRAPH_Y);
+          ctx.lineTo(x, GRAPH_Y + GRAPH_H);
+          ctx.stroke();
+        }
+
+        // Horizontal speed level lines (400%, 200%, 50%, 25%)
+        for (const sVal of [4.0, 2.0, 0.5, 0.25]) {
+          const y = speedToY(sVal);
+          ctx.beginPath();
+          ctx.moveTo(GRAPH_X, y);
+          ctx.lineTo(GRAPH_X + GRAPH_W, y);
+          ctx.stroke();
+        }
+
+        // Dashed 100% (1.0x) reference baseline
+        ctx.save();
+        ctx.setLineDash([7, 7]);
+        ctx.beginPath();
+        ctx.moveTo(GRAPH_X, BASE_Y);
+        ctx.lineTo(GRAPH_X + GRAPH_W, BASE_Y);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "#CFCBC0";
+        ctx.stroke();
+        ctx.restore();
+
+        // Tinted FAST (Cobalt above 100%) and SLOW-MO (Vermilion below 100%) fills
+        const SAMPLES = 200;
+        // Fast fill (>1.0x)
+        ctx.beginPath();
+        ctx.moveTo(GRAPH_X, BASE_Y);
+        for (let i = 0; i <= SAMPLES; i++) {
+          const nx = i / SAMPLES;
+          const s = Math.max(1.0, evalSpeed(nx));
+          ctx.lineTo(GRAPH_X + nx * GRAPH_W, speedToY(s));
+        }
+        ctx.lineTo(GRAPH_X + GRAPH_W, BASE_Y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(37, 99, 235, 0.11)";
+        ctx.fill();
+
+        // Slow-mo fill (<1.0x)
+        ctx.beginPath();
+        ctx.moveTo(GRAPH_X, BASE_Y);
+        for (let i = 0; i <= SAMPLES; i++) {
+          const nx = i / SAMPLES;
+          const s = Math.min(1.0, evalSpeed(nx));
+          ctx.lineTo(GRAPH_X + nx * GRAPH_W, speedToY(s));
+        }
+        ctx.lineTo(GRAPH_X + GRAPH_W, BASE_Y);
+        ctx.closePath();
+        ctx.fillStyle = "rgba(230, 59, 46, 0.11)";
+        ctx.fill();
+
+        // Main Speed Ramp Curve (Charcoal #18181A)
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const nx = i / SAMPLES;
+          const x = GRAPH_X + nx * GRAPH_W;
+          const y = speedToY(evalSpeed(nx));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4 Ramp Shoulder Keyframe Diamonds
+        for (const kx of [0.19, 0.48, 0.83]) {
+          const dx = GRAPH_X + kx * GRAPH_W;
+          const dy = speedToY(evalSpeed(kx));
+          const s = 9;
+          ctx.beginPath();
+          ctx.moveTo(dx, dy - s);
+          ctx.lineTo(dx + s, dy);
+          ctx.lineTo(dx, dy + s);
+          ctx.lineTo(dx - s, dy);
+          ctx.closePath();
+          ctx.fillStyle = C_ALABASTER;
+          ctx.fill();
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = C_CHARCOAL;
+          ctx.stroke();
+        }
+
+        // Playhead vertical needle inside graph bay
+        const phScreenX = GRAPH_X + st.phX * GRAPH_W;
+        const phScreenY = speedToY(st.speed);
+
+        ctx.beginPath();
+        ctx.moveTo(phScreenX, GRAPH_Y);
+        ctx.lineTo(phScreenX, GRAPH_Y + GRAPH_H);
+        ctx.lineWidth = 2.8;
+        ctx.strokeStyle = zoneColor;
+        ctx.stroke();
+
+        // Tracer ring & dot riding directly on speed curve
+        ctx.beginPath();
+        ctx.arc(phScreenX, phScreenY, 13, 0, TWO_PI);
+        ctx.fillStyle = zoneColor;
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_ALABASTER;
+        ctx.stroke();
+
+        ctx.restore(); // end graph bay clip
+
+        // Left Y-Axis Speed Labels
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (const item of [
+          { v: 4.0,  lbl: "400%", col: C_COBALT    },
+          { v: 2.0,  lbl: "200%", col: C_SLATE     },
+          { v: 1.0,  lbl: "100%", col: C_CHARCOAL  },
+          { v: 0.25, lbl: " 25%", col: C_VERMILION }
+        ]) {
+          ctx.fillStyle = item.col;
+          ctx.fillText(item.lbl, GRAPH_X - 14, speedToY(item.v));
+        }
+
+        // 5. BOTTOM SYNCED FRAME-DENSITY STRIP (ticks compress in 400% fast, stretch in 25% slow-mo!)
+        roundRectPath(GRAPH_X, STRIP_Y, GRAPH_W, STRIP_H, 12);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("FRAMES", GRAPH_X - 14, STRIP_Y + STRIP_H / 2 + 1);
+
+        // Draw density-modulated frame ticks (tightly packed at 400%, sparse at 25%)
+        let fx = 0.015;
+        while (fx < 0.985) {
+          const spd = evalSpeed(fx);
+          const screenX = GRAPH_X + fx * GRAPH_W;
+          const isPast = fx <= st.phX;
+          ctx.beginPath();
+          ctx.moveTo(screenX, STRIP_Y + 12);
+          ctx.lineTo(screenX, STRIP_Y + STRIP_H - 12);
+          ctx.lineWidth = 2.2;
+          ctx.strokeStyle = isPast
+            ? (spd > 1.35 ? C_COBALT : (spd < 0.75 ? C_VERMILION : C_CHARCOAL))
+            : C_SLATE_DIM;
+          ctx.stroke();
+          // Step inversely proportional to speed -> 4x tighter in fast zone, 4x wider in slow-mo!
+          fx += 0.018 / Math.pow(spd, 0.75);
+        }
+
+        // Playhead indicator continuation into frame strip
+        ctx.beginPath();
+        ctx.moveTo(phScreenX, STRIP_Y + 4);
+        ctx.lineTo(phScreenX, STRIP_Y + STRIP_H - 4);
+        ctx.lineWidth = 3.2;
+        ctx.strokeStyle = zoneColor;
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

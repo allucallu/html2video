@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPU Cluster & VRAM Allocation Matrix Monitor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Precision Lab Telemetry & Industrial Instrumentation
+      const C_BG = "#000000";
+      const C_CHALK = "#ECECE6";
+      const C_PEWTER = "#8A9094";
+      const C_GRAPHITE = "#3A3F45";
+      const C_GRAPHITE_DIM = "#202428";
+      const C_ORANGE = "#FF5C1A";
+      const C_SAGE = "#5FA896";
+
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact periodic 10s seamless loop
+
+      // Strict Broadcast Safe Margin Layout (160px all around -> x: 160..2400, y: 160..1280)
+      const SAFE_L = 160;
+      const SAFE_R = LOGICAL_W - 160; // 2400
+      const TOTAL_W = SAFE_R - SAFE_L; // 2240
+      const HEADER_Y = 186;
+      const TOP_RULE_Y = 224;
+
+      // 4x2 GPU Node Matrix Grid
+      const COLS = 4;
+      const ROWS = 2;
+      const GAP_X = 32;
+      const GAP_Y = 30;
+      const NODE_W = (TOTAL_W - GAP_X * (COLS - 1)) / COLS; // 536px exact
+      const NODE_H = 384;
+      const GRID_TOP = 258;
+
+      // Bottom Cluster Aggregate Bar
+      const AGG_TOP = GRID_TOP + ROWS * NODE_H + (ROWS - 1) * GAP_Y + 34; // 1090
+      const AGG_H = 186; // Bottom at 1276 (164px bottom safe margin)
+
+      // Deterministic per-node harmonic compute load (0..100%)
+      function sampleNodeLoad(nodeIdx, phase) {
+        const phi = phase - (nodeIdx * TWO_PI) / 8;
+        const v =
+          70.5 +
+          16.5 * Math.sin(phi) +
+          7.8 * Math.cos(phi * 2 + nodeIdx * 0.6) +
+          4.2 * Math.sin(phi * 3 - nodeIdx * 0.9);
+        return Math.max(24, Math.min(98.5, v));
+      }
+
+      function sampleNodeVramGb(nodeIdx, phase) {
+        const phi = phase - (nodeIdx * TWO_PI) / 8 + 0.5;
+        const gb = 58.0 + 11.2 * Math.sin(phi) + 4.8 * Math.cos(phi * 2 + nodeIdx * 0.4);
+        return Math.max(28, Math.min(77.6, gb));
+      }
+
+      function drawTabularText(text, x, y, charStep, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * charStep;
+        else if (align === "center") startX = x - ((len - 1) * charStep) / 2;
+
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * charStep, y);
+        }
+      }
+
+      function drawCornerBrackets(x, y, w, h, len, color, lw) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+        ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+        ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+        ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+        ctx.stroke();
+      }
+
+      function drawNodeCard(nodeIdx, x, y, timePhase, steppedPhase) {
+        const loadNow = sampleNodeLoad(nodeIdx, timePhase);
+        const loadDisp = sampleNodeLoad(nodeIdx, steppedPhase);
+        const vramNow = sampleNodeVramGb(nodeIdx, timePhase);
+        const vramDisp = sampleNodeVramGb(nodeIdx, steppedPhase);
+        const tempDisp = Math.round(52 + (loadDisp / 100) * 31); // 52..83 C
+
+        const isPeak = loadNow >= 85.0;
+        const isNominal = loadNow < 68.0;
+        const statusCol = isPeak ? C_ORANGE : isNominal ? C_SAGE : C_CHALK;
+
+        // 1. Subtle Hairline Box & Optical Corner Brackets
+        ctx.strokeStyle = isPeak ? "rgba(255, 92, 26, 0.35)" : C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(x, y, NODE_W, NODE_H);
+        drawCornerBrackets(x, y, NODE_W, NODE_H, 14, isPeak ? C_ORANGE : C_PEWTER, isPeak ? 2 : 1.5);
+
+        const padX = 24;
+        const innerW = NODE_W - padX * 2;
+
+        // 2. Top Node Header Row
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = statusCol;
+        ctx.fillRect(x + padX, y + 25, 9, 9);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText(`NODE 0${nodeIdx + 1}`, x + padX + 20, y + 30);
+
+        ctx.fillStyle = isPeak ? C_ORANGE : C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText(`${tempDisp}°C`, x + NODE_W - padX, y + 30);
+
+        // Header divider
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x + padX, y + 52);
+        ctx.lineTo(x + NODE_W - padX, y + 52);
+        ctx.stroke();
+
+        // 3. Primary Utilization Readout
+        ctx.fillStyle = isPeak ? C_ORANGE : C_CHALK;
+        ctx.font = `600 46px ${FONT_MONO}`;
+        drawTabularText(`${loadDisp.toFixed(1)}%`, x + padX + 14, y + 96, 28.5, "left");
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 14px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText(isPeak ? "HIGH LOAD" : "COMPUTE", x + NODE_W - padX, y + 102);
+
+        // 4. 20-Segment Stepped Compute Block Meter
+        const segs = 20;
+        const segGap = 6;
+        const segW = (innerW - segGap * (segs - 1)) / segs;
+        const litSegs = Math.round((loadNow / 100) * segs);
+        const meterY = y + 140;
+
+        for (let s = 0; s < segs; s++) {
+          const sx = x + padX + s * (segW + segGap);
+          ctx.fillStyle = s < litSegs ? (s >= 16 ? C_ORANGE : C_CHALK) : C_GRAPHITE_DIM;
+          ctx.fillRect(sx, meterY, segW, 20);
+        }
+
+        // 5. Micro-Sparkline Waveform (Periodic History)
+        const spX = x + padX;
+        const spY = y + 184;
+        const spH = 90;
+
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(spX, spY, innerW, spH);
+
+        // Subtle mid horizontal reference line
+        ctx.beginPath();
+        ctx.moveTo(spX, spY + spH / 2);
+        ctx.lineTo(spX + innerW, spY + spH / 2);
+        ctx.stroke();
+
+        const SAMPLES = 72;
+        ctx.beginPath();
+        for (let i = 0; i <= SAMPLES; i++) {
+          const xn = i / SAMPLES;
+          const sx = spX + xn * innerW;
+          // Show trailing 1/2 cycle history up to live right edge
+          const samplePhase = timePhase - (1 - xn) * Math.PI;
+          const val = sampleNodeLoad(nodeIdx, samplePhase);
+          const sy = spY + spH - ((val - 20) / 85) * spH;
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.strokeStyle = isPeak ? C_ORANGE : C_CHALK;
+        ctx.lineWidth = 2;
+        ctx.lineJoin = "round";
+        ctx.stroke();
+
+        // Live right-edge sample dot
+        const liveSy = spY + spH - ((loadNow - 20) / 85) * spH;
+        ctx.fillStyle = isPeak ? C_ORANGE : C_CHALK;
+        ctx.fillRect(spX + innerW - 3.5, liveSy - 3.5, 7, 7);
+
+        // 6. Bottom VRAM Allocation Bar
+        const vramLabelY = y + 304;
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 14px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("VRAM ALLOC", x + padX, vramLabelY);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 15px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText(`${vramDisp.toFixed(1)} / 80.0 GB`, x + NODE_W - padX, vramLabelY);
+
+        const vbY = y + 328;
+        const vbH = 14;
+        ctx.fillStyle = C_GRAPHITE_DIM;
+        ctx.fillRect(x + padX, vbY, innerW, vbH);
+        ctx.fillStyle = vramNow >= 68 ? C_ORANGE : C_PEWTER;
+        ctx.fillRect(x + padX, vbY, innerW * (vramNow / 80), vbH);
+
+        // 85% VRAM warning notch
+        const notchX = x + padX + innerW * 0.85;
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.moveTo(notchX, vbY - 4);
+        ctx.lineTo(notchX, vbY + vbH + 4);
+        ctx.stroke();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const timePhase = (sec / LOOP_SEC) * TWO_PI;
+
+        // Quantized 0.25s step (40 steps per 10.0s loop) for crisp numeric readouts
+        const secStepped = Math.floor(sec * 4) / 4;
+        const steppedPhase = (secStepped / LOOP_SEC) * TWO_PI;
+
+        // Compute aggregate cluster metrics
+        let sumLoadNow = 0;
+        let sumLoadDisp = 0;
+        let sumVramNow = 0;
+        let sumVramDisp = 0;
+        for (let k = 0; k < 8; k++) {
+          sumLoadNow += sampleNodeLoad(k, timePhase);
+          sumLoadDisp += sampleNodeLoad(k, steppedPhase);
+          sumVramNow += sampleNodeVramGb(k, timePhase);
+          sumVramDisp += sampleNodeVramGb(k, steppedPhase);
+        }
+        const avgLoadNow = sumLoadNow / 8;
+        const avgLoadDisp = sumLoadDisp / 8;
+        const powerKw = 2.4 + (avgLoadDisp / 100) * 3.2; // ~4.6 KW
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 Background
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Top Instrument Header Bar
+        ctx.textBaseline = "middle";
+
+        const badgeW = 96;
+        const badgeH = 38;
+        const badgeY = HEADER_Y - badgeH / 2;
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 1.75;
+        ctx.strokeRect(SAFE_L + 1, badgeY + 1, badgeW - 2, badgeH - 2);
+        ctx.fillStyle = C_ORANGE;
+        ctx.fillRect(SAFE_L + 1, badgeY + 1, 7, badgeH - 2);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 18px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillText("8× GPU", SAFE_L + badgeW / 2 + 3, HEADER_Y + 1);
+
+        const divX = SAFE_L + badgeW + 22;
+        ctx.strokeStyle = C_GRAPHITE;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(divX, HEADER_Y - 14);
+        ctx.lineTo(divX, HEADER_Y + 14);
+        ctx.stroke();
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 24px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("GPU CLUSTER & VRAM ALLOCATION MATRIX", divX + 22, HEADER_Y + 1);
+
+        // Right Header Telemetry
+        ctx.fillStyle = C_SAGE;
+        ctx.fillRect(SAFE_R - 178, HEADER_Y - 5, 10, 10);
+        ctx.font = `600 17px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("CLUSTER ONLINE", SAFE_R, HEADER_Y + 1);
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 17px ${FONT_MONO}`;
+        ctx.fillText("NVLINK 900 GB/S  ·  FP8  ·", SAFE_R - 198, HEADER_Y + 1);
+
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(SAFE_L, TOP_RULE_Y);
+        ctx.lineTo(SAFE_R, TOP_RULE_Y);
+        ctx.stroke();
+
+        // 3. Render 8 GPU Compute Nodes (4x2 Matrix)
+        for (let idx = 0; idx < 8; idx++) {
+          const col = idx % COLS;
+          const row = Math.floor(idx / COLS);
+          const nx = SAFE_L + col * (NODE_W + GAP_X);
+          const ny = GRID_TOP + row * (NODE_H + GAP_Y);
+          drawNodeCard(idx, nx, ny, timePhase, steppedPhase);
+        }
+
+        // 4. Bottom Cluster Aggregate Telemetry Bar
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(SAFE_L, AGG_TOP, TOTAL_W, AGG_H);
+        drawCornerBrackets(SAFE_L, AGG_TOP, TOTAL_W, AGG_H, 16, C_CHALK, 1.75);
+
+        const col1L = SAFE_L + 36;
+        const col1W = 740;
+        const col2L = col1L + col1W + 64;
+        const col2W = 740;
+        const col3L = col2L + col2W + 64;
+
+        // Vertical dividers between the 3 aggregate columns
+        ctx.strokeStyle = C_GRAPHITE_DIM;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(col2L - 32, AGG_TOP + 24);
+        ctx.lineTo(col2L - 32, AGG_TOP + AGG_H - 24);
+        ctx.moveTo(col3L - 32, AGG_TOP + 24);
+        ctx.lineTo(col3L - 32, AGG_TOP + AGG_H - 24);
+        ctx.stroke();
+
+        // Column 1: Aggregate Cluster Load
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("AGGREGATE CLUSTER LOAD", col1L, AGG_TOP + 38);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 44px ${FONT_MONO}`;
+        drawTabularText(`${avgLoadDisp.toFixed(1)}%`, col1L + col1W - 10, AGG_TOP + 48, 27, "right");
+
+        const mSegs = 32;
+        const mGap = 6;
+        const mSegW = (col1W - mGap * (mSegs - 1)) / mSegs;
+        const mLit = Math.round((avgLoadNow / 100) * mSegs);
+        for (let s = 0; s < mSegs; s++) {
+          ctx.fillStyle = s < mLit ? (s >= 26 ? C_ORANGE : C_CHALK) : C_GRAPHITE_DIM;
+          ctx.fillRect(col1L + s * (mSegW + mGap), AGG_TOP + 114, mSegW, 28);
+        }
+
+        // Column 2: Total VRAM Allocated (out of 640 GB)
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 15px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillText("TOTAL VRAM ALLOCATED", col2L, AGG_TOP + 38);
+
+        ctx.fillStyle = C_CHALK;
+        ctx.font = `600 38px ${FONT_MONO}`;
+        drawTabularText(`${sumVramDisp.toFixed(1)}`, col2L + col2W - 132, AGG_TOP + 48, 24, "right");
+
+        ctx.fillStyle = C_PEWTER;
+        ctx.font = `500 20px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillText("/ 640 GB", col2L + col2W, AGG_TOP + 52);
+
+        const vBarY = AGG_TOP + 116;
+        const vBarH = 24;
+        ctx.fillStyle = C_GRAPHITE_DIM;
+        ctx.fillRect(col2L, vBarY, col2W, vBarH);
+        ctx.fillStyle = C_CHALK;
+        ctx.fillRect(col2L, vBarY, col2W * (sumVramNow / 640), vBarH);
+
+        const vWarnX = col2L + col2W * 0.85;
+        ctx.strokeStyle = C_ORANGE;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(vWarnX, vBarY - 6);
+        ctx.lineTo(vWarnX, vBarY + vBarH + 6);
+        ctx.stroke();
+
+        // Column 3: Power & Sync Telemetry
+        const aggSpecs = [
+          { k: "POWER DRAW",   v: `${powerKw.toFixed(2)} KW`, col: C_CHALK },
+          { k: "ACTIVE NODES", v: "08 / 08",                  col: C_CHALK },
+          { k: "FABRIC SYNC",  v: "NOMINAL",                  col: C_SAGE }
+        ];
+        for (let i = 0; i < aggSpecs.length; i++) {
+          const sy = AGG_TOP + 46 + i * 46;
+          ctx.fillStyle = C_PEWTER;
+          ctx.font = `500 15px ${FONT_MONO}`;
+          ctx.textAlign = "left";
+          ctx.fillText(aggSpecs[i].k, col3L, sy);
+
+          ctx.fillStyle = aggSpecs[i].col;
+          ctx.font = `600 18px ${FONT_MONO}`;
+          ctx.textAlign = "right";
+          ctx.fillText(aggSpecs[i].v, SAFE_R - 36, sy);
+        }
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

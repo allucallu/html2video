@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Transport Control Bar & Recording Pulse</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware capsule
+      const C_PAPER      = "#FAF9F5"; // Keycap face
+      const C_STONE      = "#E5E3DC"; // Recessed LCD & waveform well
+      const C_STONE_DEEP = "#D4D1C7"; // Subtle baselines
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, icons & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Inactive indicators
+      const C_VERMILION  = "#E63B2E"; // Record active & pulse accent
+      const C_COBALT     = "#2563EB"; // Stop/secondary feedback accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 8.0; // Exact 8s deterministic seamless loop (8x 1Hz pulse cycles)
+
+      // Capsule dimensions (centered horizontally & vertically with generous safe margins)
+      const CAP_H = 196;
+      const CAP_Y = (LOGICAL_H - CAP_H) / 2; // 622
+      const CAP_R = 46;
+      const W_MIN = 960;
+      const W_MAX = 1540; // Expands smoothly by 580px to reveal live mini-waveform bay
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      function formatTimecode(totalFrames) {
+        const f = Math.max(0, Math.floor(totalFrames));
+        const ff = f % 24;
+        const totalSec = Math.floor(f / 24);
+        const ss = totalSec % 60;
+        const mm = Math.floor(totalSec / 60) % 60;
+        const hh = Math.floor(totalSec / 3600);
+        const p2 = (n) => (n < 10 ? "0" + n : "" + n);
+        return `${p2(hh)}:${p2(mm)}:${p2(ss)}:${p2(ff)}`;
+      }
+
+      // Deterministic live audio waveform generator (zero Math.random)
+      function sampleLiveWave(u) {
+        const a = Math.abs(Math.sin(u * 1.15));
+        const b = Math.abs(Math.cos(u * 2.35 + 0.7));
+        const c = Math.abs(Math.sin(u * 0.55 - 0.4));
+        return clamp01(0.14 + 0.86 * (0.45 * a + 0.35 * b + 0.20 * c));
+      }
+
+      function computeState(sec, phase) {
+        // REC button press at 0.45s -> 0.72s
+        const recPress = Math.sin(seg(sec, 0.45, 0.72) * Math.PI);
+        // STOP button press at 6.15s -> 6.42s
+        const stopPress = Math.sin(seg(sec, 6.15, 6.42) * Math.PI);
+
+        // Recording latched state: 0.58s -> 6.28s
+        const recActive = easeOutStrong(seg(sec, 0.55, 0.74)) * (1 - easeOutStrong(seg(sec, 6.20, 6.42)));
+
+        // Horizontal expand/collapse (Continuity transition / Layout animation)
+        let expand = 0;
+        if (sec >= 0.62 && sec < 6.32) {
+          expand = easeOutStrong(seg(sec, 0.62, 1.48));
+        } else if (sec >= 6.32 && sec < 7.42) {
+          expand = 1 - easeInOutStrong(seg(sec, 6.32, 7.42));
+        }
+
+        // Exact 1Hz rhythmic recording pulse (8 full cycles across 8s loop)
+        const pulse1Hz = 0.5 + 0.5 * Math.sin(phase * 8 - Math.PI / 2);
+
+        // Stepped 24fps timecode running cleanly during active recording, reset on STOP
+        let tcFrames = 0;
+        if (sec >= 0.62 && sec < 6.28) {
+          tcFrames = Math.floor((sec - 0.62) * 24);
+        } else if (sec >= 6.28 && sec < 6.55) {
+          // Brief hold on stopped frame before clean zero-reset as bar collapses
+          tcFrames = Math.floor((6.28 - 0.62) * 24);
+        } else {
+          tcFrames = 0;
+        }
+
+        return {
+          recPress,
+          stopPress,
+          recActive,
+          expand,
+          pulse1Hz,
+          tcFrames
+        };
+      }
+
+      function drawKeycap(x, y, size, pressAmt, activeAmt, activeColor, drawIcon) {
+        ctx.save();
+        const scale = 1 - pressAmt * 0.08;
+        const dy = pressAmt * 3.0;
+        ctx.translate(x + size / 2, y + size / 2 + dy);
+        ctx.scale(scale, scale);
+        ctx.translate(-(x + size / 2), -(y + size / 2));
+
+        roundRectPath(x, y, size, size, 22);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        if (activeAmt > 0.01) {
+          ctx.globalAlpha = activeAmt;
+          ctx.fillStyle = activeColor;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = activeAmt > 0.5 ? C_CHARCOAL : C_HAIRLINE;
+        ctx.stroke();
+
+        drawIcon(x + size / 2, y + size / 2, activeAmt);
+        ctx.restore();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec, phase);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Expanding Hardware Capsule (Centered symmetrically around LOGICAL_W/2)
+        const capW = W_MIN + (W_MAX - W_MIN) * st.expand;
+        const capX = (LOGICAL_W - capW) / 2;
+
+        roundRectPath(capX, CAP_Y, capW, CAP_H, CAP_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner capsule ring
+        roundRectPath(capX + 10, CAP_Y + 10, capW - 20, CAP_H - 20, CAP_R - 8);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        const midY = CAP_Y + CAP_H / 2;
+        const padL = 42;
+        const btnSize = 96;
+        const btnGap = 16;
+        const btnY = midY - btnSize / 2;
+
+        // 3. FOUR TACTILE TRANSPORT KEYCAPS (REW, PLAY, STOP, REC)
+        // REW
+        drawKeycap(capX + padL, btnY, btnSize, 0, 0, C_CHARCOAL, (cx, cy) => {
+          ctx.fillStyle = C_CHARCOAL;
+          for (const ox of [-10, 8]) {
+            ctx.beginPath();
+            ctx.moveTo(cx + ox - 11, cy);
+            ctx.lineTo(cx + ox + 5, cy - 11);
+            ctx.lineTo(cx + ox + 5, cy + 11);
+            ctx.closePath();
+            ctx.fill();
+          }
+        });
+
+        // PLAY
+        drawKeycap(capX + padL + (btnSize + btnGap), btnY, btnSize, 0, 0, C_COBALT, (cx, cy) => {
+          ctx.fillStyle = C_CHARCOAL;
+          ctx.beginPath();
+          ctx.moveTo(cx - 9, cy - 14);
+          ctx.lineTo(cx + 15, cy);
+          ctx.lineTo(cx - 9, cy + 14);
+          ctx.closePath();
+          ctx.fill();
+        });
+
+        // STOP
+        drawKeycap(capX + padL + (btnSize + btnGap) * 2, btnY, btnSize, st.stopPress, st.stopPress * 0.85, C_CHARCOAL, (cx, cy, act) => {
+          ctx.fillStyle = act > 0.4 ? C_ALABASTER : C_CHARCOAL;
+          roundRectPath(cx - 12, cy - 12, 24, 24, 4);
+          ctx.fill();
+        });
+
+        // REC (Vermilion active with rhythmic 1Hz pulse)
+        drawKeycap(capX + padL + (btnSize + btnGap) * 3, btnY, btnSize, st.recPress, st.recActive, C_VERMILION, (cx, cy, act) => {
+          // Outer subtle pulse ring inside REC keycap when recording
+          if (act > 0.2) {
+            ctx.save();
+            ctx.globalAlpha = act * (0.35 + 0.65 * st.pulse1Hz);
+            ctx.beginPath();
+            ctx.arc(cx, cy, 22 + st.pulse1Hz * 4, 0, TWO_PI);
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = C_ALABASTER;
+            ctx.stroke();
+            ctx.restore();
+          }
+          ctx.beginPath();
+          ctx.arc(cx, cy, 15, 0, TWO_PI);
+          ctx.fillStyle = act > 0.5 ? C_ALABASTER : C_VERMILION;
+          ctx.fill();
+        });
+
+        // Vertical Divider after transport buttons
+        const div1X = capX + padL + btnSize * 4 + btnGap * 3 + 26;
+        ctx.beginPath();
+        ctx.moveTo(div1X, CAP_Y + 38);
+        ctx.lineTo(div1X, CAP_Y + CAP_H - 38);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // 4. RECESSED TIMECODE & STATUS LCD WELL
+        const lcdX = div1X + 26;
+        const lcdW = 382;
+        const lcdH = 114;
+        const lcdY = midY - lcdH / 2;
+
+        roundRectPath(lcdX, lcdY, lcdW, lcdH, 20);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = st.recActive > 0.5 ? C_VERMILION : C_HAIRLINE;
+        ctx.stroke();
+
+        // LCD Top Row: Live Status Dot + STANDBY / REC + 24P
+        const lcdTopY = lcdY + 30;
+        ctx.beginPath();
+        ctx.arc(lcdX + 26, lcdTopY, 6, 0, TWO_PI);
+        if (st.recActive > 0.4) {
+          ctx.save();
+          ctx.globalAlpha = 0.45 + 0.55 * st.pulse1Hz;
+          ctx.fillStyle = C_VERMILION;
+          ctx.fill();
+          ctx.restore();
+        } else {
+          ctx.fillStyle = C_SLATE_DIM;
+          ctx.fill();
+        }
+
+        ctx.font = `700 14px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.recActive > 0.5 ? C_VERMILION : C_SLATE;
+        ctx.fillText(st.recActive > 0.5 ? "RECORDING" : "STANDBY", lcdX + 42, lcdTopY + 1);
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("24 FPS · STEREO", lcdX + lcdW - 22, lcdTopY + 1);
+
+        // LCD Bottom Row: Large Tabular Timecode
+        ctx.font = `600 38px ${FONT_MONO}`;
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        drawTabularText(formatTimecode(st.tcFrames), lcdX + lcdW / 2, lcdY + 76, 26.5, "center");
+
+        // 5. EXPANDABLE LIVE MINI-WAVEFORM BAY (Reveal via Clip-path)
+        const waveAvailW = (capX + capW - 42) - (lcdX + lcdW + 24);
+        if (waveAvailW > 18) {
+          const waveX = lcdX + lcdW + 24;
+          const waveY = lcdY;
+          const waveH = lcdH;
+          const fullWaveW = 556;
+
+          ctx.save();
+          // Clip-path reveal strictly matching current expanded width
+          roundRectPath(waveX, waveY, waveAvailW, waveH, 20);
+          ctx.clip();
+
+          // Recessed bay background
+          ctx.fillStyle = C_STONE;
+          ctx.fillRect(waveX, waveY, waveAvailW, waveH);
+
+          // Center audio baseline
+          const wMidY = waveY + waveH / 2;
+          ctx.beginPath();
+          ctx.moveTo(waveX + 14, wMidY);
+          ctx.lineTo(waveX + waveAvailW - 14, wMidY);
+          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = C_STONE_DEEP;
+          ctx.stroke();
+
+          // Live deterministic scrolling waveform bars
+          const barPitch = 12;
+          const barW = 5.5;
+          const maxAmp = (waveH - 34) / 2;
+          const barCount = Math.floor((fullWaveW - 44) / barPitch);
+          const scrollPhase = sec * 8.5; // Smooth deterministic scroll speed
+
+          for (let b = 0; b < barCount; b++) {
+            const bx = waveX + 20 + b * barPitch;
+            if (bx > waveX + waveAvailW - 24) break;
+            const amp = sampleLiveWave(b * 0.48 - scrollPhase) * maxAmp * (0.2 + 0.8 * st.expand);
+            const isRecent = bx > waveX + waveAvailW - 76;
+            ctx.fillStyle = isRecent && st.recActive > 0.4 ? C_VERMILION : C_CHARCOAL;
+            roundRectPath(bx, wMidY - amp, barW, amp * 2, 2.5);
+            ctx.fill();
+          }
+
+          // Live Vermilion write-head vertical cursor at right edge of waveform
+          if (st.recActive > 0.2) {
+            const headX = waveX + waveAvailW - 16;
+            ctx.beginPath();
+            ctx.moveTo(headX, waveY + 14);
+            ctx.lineTo(headX, waveY + waveH - 14);
+            ctx.lineWidth = 3;
+            ctx.lineCap = "round";
+            ctx.strokeStyle = C_VERMILION;
+            ctx.stroke();
+          }
+
+          ctx.restore();
+
+          // Outer crisp border of waveform well
+          roundRectPath(waveX, waveY, waveAvailW, waveH, 20);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = C_HAIRLINE;
+          ctx.stroke();
+        }
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

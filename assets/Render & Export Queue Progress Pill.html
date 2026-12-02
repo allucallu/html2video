@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Render & Export Queue Progress Pill</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Inner badge surface
+      const C_STONE      = "#E5E3DC"; // Recessed wells
+      const C_STONE_DEEP = "#D4D1C7"; // Unfilled segments
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, icons & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Active encoding indicator
+      const C_COBALT     = "#2563EB"; // Progress & completion accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 8.0; // Exact 8s deterministic seamless loop
+
+      // Centered horizontal progress capsule in 2560x1440 with generous safe margins
+      const MOD_W = 1440;
+      const MOD_H = 272;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 560
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 584
+      const MOD_R = 44;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function popOvershoot(u) {
+        if (u <= 0 || u >= 1) return 0;
+        return Math.sin(u * Math.PI * 1.5) * Math.exp(-3.8 * u) * (1 - u);
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Realistic monotonic GPU render progress curve (zero backward dips, zero Math.random)
+      function renderProgressCurve(u) {
+        if (u <= 0) return 0;
+        if (u >= 1) return 1;
+        // Blend smooth progression with gentle deterministic encoding cadence
+        const base = u + 0.032 * Math.sin(u * TWO_PI * 2) * Math.sin(u * Math.PI);
+        return clamp01(base);
+      }
+
+      function computeState(sec) {
+        let progress = 0;
+        let isRendering = 0;
+        let doneAmt = 0;
+        let checkDraw = 0;
+        let donePop = 0;
+        let resetFade = 0;
+
+        if (sec >= 0.40 && sec < 5.20) {
+          const u = seg(sec, 0.40, 5.20);
+          progress = renderProgressCurve(u);
+          isRendering = 1;
+        } else if (sec >= 5.20 && sec < 6.80) {
+          progress = 1.0;
+          doneAmt = easeOutStrong(seg(sec, 5.20, 5.45));
+          checkDraw = easeOutStrong(seg(sec, 5.26, 5.64));
+          donePop = popOvershoot(seg(sec, 5.20, 5.75));
+        } else if (sec >= 6.80 && sec < 7.65) {
+          const ru = easeInOutStrong(seg(sec, 6.80, 7.65));
+          progress = 1.0 - ru;
+          doneAmt = 1.0 - easeOutStrong(seg(sec, 6.80, 7.12));
+          checkDraw = doneAmt;
+          resetFade = Math.sin(seg(sec, 6.80, 7.65) * Math.PI);
+        }
+
+        // Spinner rotation (exact integer revolutions during rendering window)
+        const spinAng = sec * Math.PI * 1.5;
+        const pctInt = Math.round(progress * 100);
+        const frameInt = Math.round(progress * 240);
+        const etaSec = Math.max(0, Math.ceil((1 - progress) * 12));
+
+        return {
+          progress,
+          isRendering,
+          doneAmt,
+          checkDraw,
+          donePop,
+          resetFade,
+          spinAng,
+          pctInt,
+          frameInt,
+          etaSec
+        };
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Capsule
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 10, MOD_Y + 10, MOD_W - 20, MOD_H - 20, MOD_R - 8);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        const midY = MOD_Y + MOD_H / 2;
+
+        // 3. LEFT CIRCULAR STATUS BADGE (Spinner -> Morph/Pop-in Checkmark)
+        const badgeCX = MOD_X + 114;
+        const badgeCY = midY;
+        const badgeR = 64;
+
+        ctx.save();
+        const bScale = 1 + st.donePop * 0.14;
+        ctx.translate(badgeCX, badgeCY);
+        ctx.scale(bScale, bScale);
+        ctx.translate(-badgeCX, -badgeCY);
+
+        // Outer recessed well
+        ctx.beginPath();
+        ctx.arc(badgeCX, badgeCY, badgeR, 0, TWO_PI);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        if (st.doneAmt > 0.01) {
+          ctx.globalAlpha = st.doneAmt;
+          ctx.fillStyle = C_COBALT;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = st.doneAmt > 0.5 ? C_CHARCOAL : C_HAIRLINE;
+        ctx.stroke();
+
+        // Active radial spinner ticks when rendering or standby
+        if (st.doneAmt < 0.98) {
+          ctx.save();
+          ctx.globalAlpha = 1 - st.doneAmt;
+          const TICKS = 12;
+          for (let t = 0; t < TICKS; t++) {
+            const a = (t / TICKS) * TWO_PI + (st.isRendering ? st.spinAng : 0);
+            const x0 = badgeCX + Math.cos(a) * 34;
+            const y0 = badgeCY + Math.sin(a) * 34;
+            const x1 = badgeCX + Math.cos(a) * 46;
+            const y1 = badgeCY + Math.sin(a) * 46;
+            ctx.beginPath();
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(x1, y1);
+            ctx.lineWidth = t === 0 && st.isRendering ? 4 : 2.6;
+            ctx.lineCap = "round";
+            ctx.strokeStyle = st.isRendering ? (t < 3 ? C_COBALT : C_CHARCOAL) : C_SLATE_DIM;
+            ctx.stroke();
+          }
+
+          // Center minimal export-up arrow glyph
+          ctx.beginPath();
+          ctx.moveTo(badgeCX, badgeCY + 13);
+          ctx.lineTo(badgeCX, badgeCY - 12);
+          ctx.moveTo(badgeCX - 10, badgeCY - 2);
+          ctx.lineTo(badgeCX, badgeCY - 13);
+          ctx.lineTo(badgeCX + 10, badgeCY - 2);
+          ctx.lineWidth = 3;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = st.isRendering ? C_CHARCOAL : C_SLATE;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Animated Line-drawing checkmark on completion (DONE)
+        if (st.checkDraw > 0.01) {
+          ctx.save();
+          ctx.lineWidth = 6.5;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = C_ALABASTER;
+
+          const p0 = { x: badgeCX - 22, y: badgeCY + 2 };
+          const p1 = { x: badgeCX - 6,  y: badgeCY + 18 };
+          const p2 = { x: badgeCX + 24, y: badgeCY - 16 };
+
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          if (st.checkDraw <= 0.4) {
+            const u = st.checkDraw / 0.4;
+            ctx.lineTo(p0.x + (p1.x - p0.x) * u, p0.y + (p1.y - p0.y) * u);
+          } else {
+            const u = (st.checkDraw - 0.4) / 0.6;
+            ctx.lineTo(p1.x, p1.y);
+            ctx.lineTo(p1.x + (p2.x - p1.x) * u, p1.y + (p2.y - p1.y) * u);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // 4. CENTER PROGRESS & TELEMETRY COLUMN
+        const colX = MOD_X + 214;
+        const colW = 918;
+
+        // Top row: EXPORT QUEUE + Format Tag + Live Status Pill
+        const topY = MOD_Y + 66;
+        ctx.beginPath();
+        ctx.arc(colX + 7, topY, 6, 0, TWO_PI);
+        ctx.fillStyle = st.doneAmt > 0.5 ? C_COBALT : (st.isRendering ? C_VERMILION : C_SLATE_DIM);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("EXPORT QUEUE", colX + 24, topY + 1);
+
+        // Format badge pill
+        const fmtX = colX + 216;
+        roundRectPath(fmtX, topY - 16, 166, 32, 8);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("4K · PRORES 422", fmtX + 83, topY + 1);
+
+        // Right-aligned live status pill
+        const stW = 128;
+        const stH = 32;
+        const stX = colX + colW - stW;
+        const stLabel = st.doneAmt > 0.5 ? "COMPLETE" : (st.isRendering ? "RENDERING" : "STANDBY");
+        roundRectPath(stX, topY - stH / 2, stW, stH, stH / 2);
+        ctx.fillStyle = st.doneAmt > 0.5 ? C_COBALT : (st.isRendering ? C_CHARCOAL : C_STONE);
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = st.doneAmt > 0.5 ? C_COBALT : (st.isRendering ? C_CHARCOAL : C_HAIRLINE);
+        ctx.stroke();
+
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillStyle = st.doneAmt > 0.5 || st.isRendering ? C_ALABASTER : C_SLATE;
+        ctx.fillText(stLabel, stX + stW / 2, topY + 1);
+
+        // Middle Row: Segmented Hardware Progress Bar Well
+        const barY = midY - 16;
+        const barH = 44;
+        roundRectPath(colX, barY, colW, barH, 14);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = st.doneAmt > 0.5 ? C_COBALT : C_HAIRLINE;
+        ctx.stroke();
+
+        // 32 discrete tactile progress segments inside the well
+        const SEG_COUNT = 32;
+        const innerPad = 8;
+        const segGap = 6;
+        const segW = (colW - innerPad * 2 - segGap * (SEG_COUNT - 1)) / SEG_COUNT;
+        const segH = barH - innerPad * 2;
+        const exactFilled = st.progress * SEG_COUNT;
+
+        // Deterministic shimmer sweep index across filled segments while rendering
+        const shimmerPos = ((sec * 2.2) % 1.4) * SEG_COUNT;
+
+        for (let s = 0; s < SEG_COUNT; s++) {
+          const sx = colX + innerPad + s * (segW + segGap);
+          const sy = barY + innerPad;
+          const fillFrac = clamp01(exactFilled - s);
+
+          // Unfilled recess segment
+          roundRectPath(sx, sy, segW, segH, 5);
+          ctx.fillStyle = C_STONE_DEEP;
+          ctx.fill();
+
+          if (fillFrac > 0.02) {
+            ctx.save();
+            roundRectPath(sx, sy, segW * fillFrac, segH, 5);
+            if (st.doneAmt > 0.5) {
+              ctx.fillStyle = C_COBALT;
+            } else {
+              // Subtle deterministic shimmer highlight on leading/sweeping segments
+              const dist = Math.abs(s - shimmerPos);
+              ctx.fillStyle = st.isRendering && dist < 2.2 ? C_COBALT : C_CHARCOAL;
+            }
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+
+        // Bottom Row: FRAME counter & ETA countdown (tabular)
+        const botY = MOD_Y + MOD_H - 54;
+        const fStr = String(st.frameInt).padStart(4, "0");
+        const eStr = String(st.etaSec).padStart(2, "0");
+
+        ctx.font = `600 14px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("FRAME", colX, botY);
+        ctx.fillStyle = C_CHARCOAL;
+        drawTabularText(`${fStr} / 0240`, colX + 64, botY, 10.6, "left");
+
+        ctx.fillStyle = C_SLATE;
+        ctx.textAlign = "right";
+        ctx.fillText("ETA", colX + colW - 66, botY);
+        ctx.fillStyle = st.doneAmt > 0.5 ? C_COBALT : C_CHARCOAL;
+        drawTabularText(`00:${eStr}`, colX + colW - 4, botY, 10.6, "right");
+
+        // 5. RIGHT RECESSED PERCENTAGE READOUT WELL
+        const pctW = 236;
+        const pctH = 148;
+        const pctX = MOD_X + MOD_W - pctW - 42;
+        const pctY = midY - pctH / 2;
+
+        roundRectPath(pctX, pctY, pctW, pctH, 22);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = st.doneAmt > 0.5 ? C_COBALT : C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("PROGRESS", pctX + pctW / 2, pctY + 30);
+
+        const pctStr = String(st.pctInt).padStart(3, " ");
+        ctx.font = `600 58px ${FONT_MONO}`;
+        ctx.fillStyle = st.doneAmt > 0.5 ? C_COBALT : C_CHARCOAL;
+        drawTabularText(pctStr, pctX + pctW - 62, pctY + 92, 36, "right");
+
+        ctx.font = `600 26px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("%", pctX + pctW - 22, pctY + 100);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

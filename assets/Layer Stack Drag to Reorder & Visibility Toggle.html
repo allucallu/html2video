@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Layer Stack Drag to Reorder & Visibility Toggle</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Layer card surface
+      const C_STONE      = "#E5E3DC"; // Recessed stack bay
+      const C_STONE_DEEP = "#D4D1C7"; // Dragged slot placeholder
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, icons & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted text & hidden layers
+      const C_VERMILION  = "#E63B2E"; // Hidden/muted toggle accent
+      const C_COBALT     = "#2563EB"; // Active drag & reorder accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered vertical layer console in 2560x1440 with generous safe margins
+      const MOD_W = 860;
+      const MOD_H = 860;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 850
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 290
+      const MOD_R = 34;
+      const PAD_X = 40;
+
+      // Recessed stack bay inside console
+      const BAY_X = MOD_X + PAD_X;
+      const BAY_Y = MOD_Y + 124;
+      const BAY_W = MOD_W - PAD_X * 2; // 780
+      const BAY_H = MOD_H - 164;       // 696
+
+      const ROW_X = BAY_X + 24;
+      const ROW_W = BAY_W - 48; // 732
+      const ROW_H = 142;
+      const ROW_GAP = 18;
+      const ROW_STEP = ROW_H + ROW_GAP; // 160
+      const FIRST_ROW_Y = BAY_Y + 26;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      const LAYERS = [
+        { id: "01", name: "GRADE", meta: "LUT · 100%",  blend: "COLOR"  },
+        { id: "02", name: "TYPE",  meta: "SANS · 100%", blend: "NORMAL" },
+        { id: "03", name: "FX",    meta: "GRAIN · 40%", blend: "SCREEN" },
+        { id: "04", name: "PLATE", meta: "4K · 24FPS",  blend: "BASE"   }
+      ];
+
+      function computeState(sec) {
+        // Default slots: layer 0->0, 1->1, 2->2, 3->3
+        let slotFx = 2.0;   // Layer 2 (03 · FX) moves 2 -> 1 -> 2
+        let slotType = 1.0; // Layer 1 (02 · TYPE) shifts 1 -> 2 -> 1
+        let fxLift = 0.0;   // 0..1 lifted state for 03 · FX
+        let fxLandPress = 0.0;
+
+        // Phase 1: Lift & drag 03 · FX up from slot 2 -> slot 1 (0.55s -> 2.55s)
+        if (sec >= 0.55 && sec < 2.65) {
+          fxLift = easeOutStrong(seg(sec, 0.55, 0.85)) * (1 - easeOutStrong(seg(sec, 2.15, 2.48)));
+          const dragU = easeInOutStrong(seg(sec, 0.85, 2.12));
+          slotFx = 2.0 - dragU;
+          // Staggered layout push on 02 · TYPE as 03 · FX crosses midpoint
+          const pushU = easeOutStrong(seg(sec, 1.05, 1.98));
+          slotType = 1.0 + pushU;
+          fxLandPress = Math.sin(seg(sec, 2.35, 2.62) * Math.PI);
+        }
+        // Hold swapped order (2.65s -> 6.45s)
+        else if (sec >= 2.65 && sec < 6.45) {
+          slotFx = 1.0;
+          slotType = 2.0;
+        }
+        // Phase 3: Lift & return 03 · FX back down from slot 1 -> slot 2 (6.45s -> 8.90s)
+        else if (sec >= 6.45 && sec < 8.95) {
+          fxLift = easeOutStrong(seg(sec, 6.45, 6.75)) * (1 - easeOutStrong(seg(sec, 8.35, 8.70)));
+          const retU = easeInOutStrong(seg(sec, 6.75, 8.32));
+          slotFx = 1.0 + retU;
+          const pushBackU = easeOutStrong(seg(sec, 6.95, 8.10));
+          slotType = 2.0 - pushBackU;
+          fxLandPress = Math.sin(seg(sec, 8.58, 8.88) * Math.PI);
+        }
+
+        // Phase 2: Visibility toggle on Layer 0 (01 · GRADE): hidden 3.20s -> 5.55s
+        const gradeHidden = easeOutStrong(seg(sec, 3.22, 3.44)) * (1 - easeOutStrong(seg(sec, 5.45, 5.72)));
+        const eyePress = Math.sin(seg(sec, 3.15, 3.38) * Math.PI) + Math.sin(seg(sec, 5.38, 5.62) * Math.PI);
+
+        return {
+          slots: [0.0, slotType, slotFx, 3.0],
+          fxLift,
+          fxLandPress,
+          gradeHidden,
+          eyePress: clamp01(eyePress)
+        };
+      }
+
+      // Draw crisp authored vector eye icon (open or slashed-hidden)
+      function drawEyeButton(x, y, size, hiddenAmt, pressAmt) {
+        ctx.save();
+        const scale = 1 - pressAmt * 0.08;
+        ctx.translate(x + size / 2, y + size / 2 + pressAmt * 2);
+        ctx.scale(scale, scale);
+        ctx.translate(-(x + size / 2), -(y + size / 2));
+
+        roundRectPath(x, y, size, size, 12);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        if (hiddenAmt > 0.01) {
+          ctx.globalAlpha = hiddenAmt;
+          ctx.fillStyle = C_VERMILION;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = hiddenAmt > 0.5 ? C_VERMILION : C_HAIRLINE;
+        ctx.stroke();
+
+        const cx = x + size / 2;
+        const cy = y + size / 2;
+        const fg = hiddenAmt > 0.5 ? C_ALABASTER : C_CHARCOAL;
+
+        // Eye contour
+        ctx.beginPath();
+        ctx.moveTo(cx - 14, cy);
+        ctx.quadraticCurveTo(cx, cy - 11, cx + 14, cy);
+        ctx.quadraticCurveTo(cx, cy + 11, cx - 14, cy);
+        ctx.closePath();
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = fg;
+        ctx.stroke();
+
+        // Pupil dot
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.2, 0, TWO_PI);
+        ctx.fillStyle = fg;
+        ctx.fill();
+
+        // Diagonal slash when hidden
+        if (hiddenAmt > 0.25) {
+          ctx.save();
+          ctx.globalAlpha = hiddenAmt;
+          ctx.beginPath();
+          ctx.moveTo(cx - 12, cy + 12);
+          ctx.lineTo(cx + 12, cy - 12);
+          ctx.lineWidth = 2.6;
+          ctx.lineCap = "round";
+          ctx.strokeStyle = C_ALABASTER;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.restore();
+      }
+
+      function drawLayerRow(idx, slotPos, liftAmt, landPress, hiddenAmt, eyePress) {
+        const layer = LAYERS[idx];
+        const y = FIRST_ROW_Y + slotPos * ROW_STEP;
+        const scale = 1 + liftAmt * 0.028 - landPress * 0.012;
+
+        ctx.save();
+        ctx.translate(ROW_X + ROW_W / 2, y + ROW_H / 2);
+        ctx.scale(scale, scale);
+        ctx.translate(-(ROW_X + ROW_W / 2), -(y + ROW_H / 2));
+
+        // Subtle crisp lift rim behind dragged card (no fuzzy shadow outside module)
+        if (liftAmt > 0.05) {
+          ctx.save();
+          ctx.globalAlpha = liftAmt * 0.16;
+          roundRectPath(ROW_X - 4, y + 6, ROW_W + 8, ROW_H + 4, 20);
+          ctx.fillStyle = C_CHARCOAL;
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Main card surface
+        roundRectPath(ROW_X, y, ROW_W, ROW_H, 18);
+        ctx.fillStyle = hiddenAmt > 0.5 ? "#ECEAE3" : C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = liftAmt > 0.2 ? 3.2 : 2.2;
+        ctx.strokeStyle = liftAmt > 0.2 ? C_COBALT : (hiddenAmt > 0.5 ? C_HAIRLINE : C_CHARCOAL);
+        ctx.stroke();
+
+        const midY = y + ROW_H / 2;
+
+        // Left 6-dot tactile grip handle
+        const gripX = ROW_X + 26;
+        const dotColor = liftAmt > 0.2 ? C_COBALT : (hiddenAmt > 0.5 ? "#C4C1B6" : C_SLATE_DIM);
+        ctx.fillStyle = dotColor;
+        for (let r = -1; r <= 1; r++) {
+          for (let c = 0; c <= 1; c++) {
+            ctx.beginPath();
+            ctx.arc(gripX + c * 9, midY + r * 11, 2.6, 0, TWO_PI);
+            ctx.fill();
+          }
+        }
+
+        // Index badge (01..04)
+        const idX = ROW_X + 66;
+        roundRectPath(idX, midY - 22, 48, 44, 10);
+        ctx.fillStyle = liftAmt > 0.2 ? C_COBALT : (hiddenAmt > 0.5 ? C_STONE : C_STONE);
+        ctx.fill();
+        ctx.font = `700 17px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = liftAmt > 0.2 ? C_ALABASTER : (hiddenAmt > 0.5 ? C_SLATE_DIM : C_CHARCOAL);
+        ctx.fillText(layer.id, idX + 24, midY + 1);
+
+        // Layer Title & Meta (dimmed smoothly when hidden)
+        const textX = idX + 68;
+        ctx.font = `700 24px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = hiddenAmt > 0.5 ? C_SLATE_DIM : C_CHARCOAL;
+        ctx.fillText(layer.name, textX, midY - 14);
+
+        ctx.font = `500 14px ${FONT_MONO}`;
+        ctx.fillStyle = hiddenAmt > 0.5 ? "#B5B2A8" : C_SLATE;
+        ctx.fillText(layer.meta, textX, midY + 18);
+
+        // Blend mode pill
+        const blendW = 92;
+        const blendH = 30;
+        const blendX = ROW_X + ROW_W - 196;
+        roundRectPath(blendX, midY - blendH / 2, blendW, blendH, 8);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillStyle = hiddenAmt > 0.5 ? C_SLATE_DIM : C_SLATE;
+        ctx.fillText(layer.blend, blendX + blendW / 2, midY + 1);
+
+        // Eye Visibility Toggle button
+        const eyeSize = 54;
+        drawEyeButton(ROW_X + ROW_W - eyeSize - 24, midY - eyeSize / 2, eyeSize, hiddenAmt, eyePress);
+
+        ctx.restore();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.fxLift > 0.2 ? C_COBALT : (st.gradeHidden > 0.4 ? C_VERMILION : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("LAYER STACK", ledX + 22, headY + 1);
+
+        // Right status pill
+        const pillW = 162;
+        const pillH = 34;
+        const pillX = MOD_X + MOD_W - PAD_X - pillW;
+        const pillY = headY - pillH / 2;
+
+        let pLabel = "4 LAYERS";
+        let pBg = C_STONE;
+        let pTxt = C_SLATE;
+        let pBorder = C_HAIRLINE;
+        if (st.fxLift > 0.2) {
+          pLabel = "REORDER · 03";
+          pBg = C_COBALT;
+          pTxt = C_ALABASTER;
+          pBorder = C_COBALT;
+        } else if (st.gradeHidden > 0.5) {
+          pLabel = "HIDDEN · 01";
+          pBg = C_VERMILION;
+          pTxt = C_ALABASTER;
+          pBorder = C_VERMILION;
+        }
+
+        roundRectPath(pillX, pillY, pillW, pillH, pillH / 2);
+        ctx.fillStyle = pBg;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = pBorder;
+        ctx.stroke();
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = pTxt;
+        ctx.fillText(pLabel, pillX + pillW / 2, headY + 1);
+
+        // Header divider rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. RECESSED STACK BAY
+        roundRectPath(BAY_X, BAY_Y, BAY_W, BAY_H, 22);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Dashed target drop-slot well visible while 03 · FX is lifted
+        if (st.fxLift > 0.05) {
+          const targetSlot = Math.round(st.slots[2]);
+          const dropY = FIRST_ROW_Y + targetSlot * ROW_STEP;
+          ctx.save();
+          ctx.globalAlpha = st.fxLift;
+          roundRectPath(ROW_X + 4, dropY + 4, ROW_W - 8, ROW_H - 8, 16);
+          ctx.fillStyle = C_STONE_DEEP;
+          ctx.fill();
+          ctx.setLineDash([8, 6]);
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = C_COBALT;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Draw non-dragged layers first (0, 1, 3), then dragged layer (2) on top!
+        drawLayerRow(0, st.slots[0], 0, 0, st.gradeHidden, st.eyePress);
+        drawLayerRow(1, st.slots[1], 0, 0, 0, 0);
+        drawLayerRow(3, st.slots[3], 0, 0, 0, 0);
+        drawLayerRow(2, st.slots[2], st.fxLift, st.fxLandPress, 0, 0);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

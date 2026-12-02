@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tactile Rotary Detent & Parameter Dial</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Knob cap highlight surface
+      const C_STONE      = "#E5E3DC"; // Recessed wells & dial track
+      const C_STONE_DEEP = "#D6D3CA"; // Recessed arc groove
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes, ticks & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks & inactive LEDs
+      const C_VERMILION  = "#E63B2E"; // Peak / hot zone accent
+      const C_COBALT     = "#2563EB"; // Nominal active arc accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const DEG = Math.PI / 180;
+      const LOOP_SEC = 8.0; // Exact 8s deterministic seamless loop
+
+      // Centered squircle module in 2560x1440 with generous safe margins
+      const MOD_W = 780;
+      const MOD_H = 880;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 890
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 280
+      const MOD_R = 36;
+      const PAD_X = 42;
+
+      // Dial center & sweep geometry (-135 deg to +135 deg, 0 deg = top/12 o'clock)
+      const DIAL_CX = LOGICAL_W / 2;
+      const DIAL_CY = MOD_Y + 438;
+      const START_ANG = (-225) * DEG; // 7:30 o'clock in canvas radians (0 = 3 o'clock)
+      const SWEEP_ANG = 270 * DEG;    // Ends at +45 deg (4:30 o'clock)
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      // Deterministic tactile detent spring (crisp click-in with ~6% mechanical overshoot, settles to 1.0)
+      function detentSpring(u) {
+        if (u <= 0) return 0;
+        if (u >= 1) return 1;
+        const raw = 1 - Math.exp(-7.2 * u) * Math.cos(u * Math.PI * 2.15);
+        // Blend smoothly to exact 1.0 in final 12% so zero discontinuity
+        const tail = clamp01((u - 0.88) / 0.12);
+        return raw * (1 - tail) + 1.0 * tail;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // 5 discrete upward detents from -4.0 dB (pos = 1/6) to +6.0 dB (pos = 1.0)
+      const DETENT_POS = [1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6, 1.0];
+      const STEP_WINDOWS = [
+        [0.45, 0.92],
+        [1.25, 1.72],
+        [2.05, 2.52],
+        [2.85, 3.32],
+        [3.65, 4.12]
+      ];
+
+      function computeState(sec) {
+        let pos = DETENT_POS[0]; // -4.0 dB resting
+        let activeStepIdx = 0;   // 0..5
+        let clickFlash = 0;
+        let isAdjusting = 0;
+
+        if (sec < 4.2) {
+          for (let i = 0; i < STEP_WINDOWS.length; i++) {
+            const [t0, t1] = STEP_WINDOWS[i];
+            if (sec >= t1) {
+              pos = DETENT_POS[i + 1];
+              activeStepIdx = i + 1;
+              // Brief flash tail after click lands
+              if (sec < t1 + 0.16) {
+                clickFlash = Math.max(clickFlash, 1 - seg(sec, t1, t1 + 0.16));
+              }
+            } else if (sec >= t0) {
+              const u = seg(sec, t0, t1);
+              pos = DETENT_POS[i] + (DETENT_POS[i + 1] - DETENT_POS[i]) * detentSpring(u);
+              activeStepIdx = u > 0.35 ? i + 1 : i;
+              clickFlash = Math.sin(clamp01(u) * Math.PI);
+              isAdjusting = 1;
+              break;
+            }
+          }
+        } else if (sec < 5.45) {
+          // Hold at +6.0 dB peak
+          pos = DETENT_POS[5];
+          activeStepIdx = 5;
+        } else if (sec < 7.45) {
+          // Smooth alternate/yoyo sweep back to exact t=0 (-4.0 dB)
+          const u = easeInOutStrong(seg(sec, 5.45, 7.45));
+          pos = DETENT_POS[5] + (DETENT_POS[0] - DETENT_POS[5]) * u;
+          activeStepIdx = Math.round(5 * (1 - u));
+          isAdjusting = Math.sin(u * Math.PI);
+        } else {
+          // Calm settle at exact t=0 state
+          pos = DETENT_POS[0];
+          activeStepIdx = 0;
+        }
+
+        const clampedPos = clamp01(pos);
+        const dbValue = -6.0 + clampedPos * 12.0; // -6.0 .. +6.0 dB
+        const isPeak = dbValue >= 2.95;
+
+        // Smooth pop-in for PEAK indicator badge
+        const peakAmt = clamp01((dbValue - 2.6) / 0.6);
+
+        return {
+          pos, // unclamped slightly for spring overshoot feel on knob rotation
+          clampedPos,
+          dbValue,
+          activeStepIdx,
+          clickFlash,
+          isAdjusting,
+          isPeak,
+          peakAmt
+        };
+      }
+
+      function formatDb(val) {
+        const rounded = Math.round(val * 10) / 10;
+        const absStr = Math.abs(rounded).toFixed(1);
+        if (Math.abs(rounded) < 0.05) return " 0.0";
+        return (rounded > 0 ? "+" : "-") + absStr;
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Pure solid Chroma Key background (#00FF00) — zero outer shadow spill
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Squircle Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel line
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 58;
+
+        // Active status LED
+        const ledX = MOD_X + PAD_X + 10;
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.isPeak ? C_VERMILION : (st.isAdjusting > 0.2 ? C_COBALT : C_CHARCOAL);
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("GAIN / TRIM", ledX + 22, headY + 1);
+
+        // Right PEAK status pill (Pop in when entering peak zone >= +3.0 dB)
+        const peakW = 104;
+        const peakH = 34;
+        const peakX = MOD_X + MOD_W - PAD_X - peakW;
+        const peakY = headY - peakH / 2;
+
+        ctx.save();
+        const peakScale = 1 + st.peakAmt * 0.04 * Math.sin(phase * 4);
+        ctx.translate(peakX + peakW / 2, peakY + peakH / 2);
+        ctx.scale(peakScale, peakScale);
+        ctx.translate(-(peakX + peakW / 2), -(peakY + peakH / 2));
+
+        roundRectPath(peakX, peakY, peakW, peakH, peakH / 2);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        if (st.peakAmt > 0.01) {
+          ctx.globalAlpha = st.peakAmt;
+          ctx.fillStyle = C_VERMILION;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = st.peakAmt > 0.5 ? C_VERMILION : C_HAIRLINE;
+        ctx.stroke();
+
+        // Peak LED dot
+        ctx.beginPath();
+        ctx.arc(peakX + 18, headY, 4.5, 0, TWO_PI);
+        ctx.fillStyle = st.peakAmt > 0.5 ? C_ALABASTER : C_SLATE_DIM;
+        ctx.fill();
+
+        ctx.font = `600 14px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.peakAmt > 0.5 ? C_ALABASTER : C_SLATE;
+        ctx.fillText("PEAK", peakX + 31, headY + 1);
+        ctx.restore();
+
+        // Header divider rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. PRECISION RADIAL SCALE (24 Detent Ticks + Major Labels)
+        const arcR = 230;
+        const tickInner = 248;
+        const tickOuterMinor = 262;
+        const tickOuterMajor = 274;
+        const labelR = 298;
+
+        // Recessed background track arc
+        ctx.beginPath();
+        ctx.arc(DIAL_CX, DIAL_CY, arcR, START_ANG, START_ANG + SWEEP_ANG);
+        ctx.lineWidth = 12;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = C_STONE_DEEP;
+        ctx.stroke();
+
+        // Active progress arc (Cobalt up to +3dB [pos 0.75], Vermilion above +3dB)
+        const curAng = START_ANG + st.clampedPos * SWEEP_ANG;
+        const peakSplitAng = START_ANG + 0.75 * SWEEP_ANG; // +3.0 dB threshold
+
+        if (st.clampedPos > 0.005) {
+          // Nominal Cobalt portion
+          const cobaltEnd = Math.min(curAng, peakSplitAng);
+          ctx.beginPath();
+          ctx.arc(DIAL_CX, DIAL_CY, arcR, START_ANG, cobaltEnd);
+          ctx.lineWidth = 12;
+          ctx.lineCap = "round";
+          ctx.strokeStyle = C_COBALT;
+          ctx.stroke();
+
+          // Peak Vermilion portion (if past +3.0 dB)
+          if (curAng > peakSplitAng) {
+            ctx.beginPath();
+            ctx.arc(DIAL_CX, DIAL_CY, arcR, peakSplitAng, curAng);
+            ctx.lineWidth = 12;
+            ctx.lineCap = "round";
+            ctx.strokeStyle = C_VERMILION;
+            ctx.stroke();
+          }
+        }
+
+        // 24 radial ticks (0..24 inclusive = 25 marks, major every 6 = -6, -3, 0, +3, +6)
+        const TOTAL_TICKS = 24;
+        const MAJOR_LABELS = { 0: "-6", 6: "-3", 12: "0", 18: "+3", 24: "+6" };
+
+        ctx.font = `600 16px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        for (let i = 0; i <= TOTAL_TICKS; i++) {
+          const frac = i / TOTAL_TICKS;
+          const ang = START_ANG + frac * SWEEP_ANG;
+          const isMajor = i % 6 === 0;
+          const isMid = i % 2 === 0 && !isMajor;
+          const isLit = frac <= st.clampedPos + 0.004;
+          const isHotTick = frac >= 0.75;
+
+          const r0 = tickInner;
+          const r1 = isMajor ? tickOuterMajor : (isMid ? tickOuterMinor + 4 : tickOuterMinor);
+          const x0 = DIAL_CX + Math.cos(ang) * r0;
+          const y0 = DIAL_CY + Math.sin(ang) * r0;
+          const x1 = DIAL_CX + Math.cos(ang) * r1;
+          const y1 = DIAL_CY + Math.sin(ang) * r1;
+
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.lineWidth = isMajor ? 3.2 : (isMid ? 2.0 : 1.5);
+          ctx.lineCap = "round";
+
+          if (isLit) {
+            ctx.strokeStyle = isHotTick ? C_VERMILION : C_CHARCOAL;
+          } else {
+            ctx.strokeStyle = isMajor ? C_SLATE : C_SLATE_DIM;
+          }
+          ctx.stroke();
+
+          if (isMajor) {
+            const lx = DIAL_CX + Math.cos(ang) * labelR;
+            const ly = DIAL_CY + Math.sin(ang) * labelR;
+            ctx.fillStyle = isLit && isHotTick ? C_VERMILION : (isLit ? C_CHARCOAL : C_SLATE);
+            ctx.fillText(MAJOR_LABELS[i], lx, ly);
+          }
+        }
+
+        // Tactile click-in highlight pip right on the active detent tick
+        if (st.clickFlash > 0.02) {
+          const snapAng = START_ANG + st.clampedPos * SWEEP_ANG;
+          const px = DIAL_CX + Math.cos(snapAng) * (tickInner - 18);
+          const py = DIAL_CY + Math.sin(snapAng) * (tickInner - 18);
+          ctx.save();
+          ctx.globalAlpha = st.clickFlash;
+          ctx.beginPath();
+          ctx.arc(px, py, 6.5, 0, TWO_PI);
+          ctx.fillStyle = st.isPeak ? C_VERMILION : C_COBALT;
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // 5. MACHINED ROTARY ENCODER KNOB (Rotating with spring overshoot!)
+        const knobAng = START_ANG + st.pos * SWEEP_ANG;
+        const knobR = 170;
+
+        // Recessed mounting collar well
+        ctx.beginPath();
+        ctx.arc(DIAL_CX, DIAL_CY, knobR + 22, 0, TWO_PI);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.save();
+        ctx.translate(DIAL_CX, DIAL_CY);
+        ctx.rotate(knobAng);
+
+        // Outer machined knurled bezel (36 subtle flutes that rotate physically)
+        const FLUTES = 36;
+        ctx.beginPath();
+        for (let f = 0; f < FLUTES * 2; f++) {
+          const a = (f / (FLUTES * 2)) * TWO_PI;
+          const rr = f % 2 === 0 ? knobR : knobR - 4.5;
+          const fx = Math.cos(a) * rr;
+          const fy = Math.sin(a) * rr;
+          if (f === 0) ctx.moveTo(fx, fy);
+          else ctx.lineTo(fx, fy);
+        }
+        ctx.closePath();
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fill();
+
+        // Inner aluminum/alabaster knob face
+        ctx.beginPath();
+        ctx.arc(0, 0, knobR - 14, 0, TWO_PI);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle concentric lathe groove
+        ctx.beginPath();
+        ctx.arc(0, 0, knobR - 36, 0, TWO_PI);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#E2E0D8";
+        ctx.stroke();
+
+        // Center tactile recessed dimple
+        ctx.beginPath();
+        ctx.arc(0, 0, 34, 0, TWO_PI);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Crisp inlaid rotary pointer bar (along +X in rotated knob space)
+        const ptrX0 = 56;
+        const ptrX1 = knobR - 22;
+        ctx.beginPath();
+        ctx.moveTo(ptrX0, 0);
+        ctx.lineTo(ptrX1, 0);
+        ctx.lineWidth = 11;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = st.isPeak ? C_VERMILION : C_CHARCOAL;
+        ctx.stroke();
+
+        // Tiny inner hairline inside pointer for precision craft
+        ctx.beginPath();
+        ctx.moveTo(ptrX0 + 6, 0);
+        ctx.lineTo(ptrX1 - 6, 0);
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = C_ALABASTER;
+        ctx.stroke();
+
+        ctx.restore();
+
+        // 6. BOTTOM RECESSED LCD READOUT WELL & DETENT STEP PIPS
+        const lcdY = MOD_Y + MOD_H - 142;
+        const lcdH = 98;
+        const lcdW = MOD_W - PAD_X * 2;
+        const lcdX = MOD_X + PAD_X;
+
+        roundRectPath(lcdX, lcdY, lcdW, lcdH, 16);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Left side inside LCD: "OUTPUT" label + 5 hardware detent step pips
+        ctx.font = `600 14px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("DETENT STEP", lcdX + 28, lcdY + 32);
+
+        for (let p = 0; p < 5; p++) {
+          const pipX = lcdX + 28 + p * 34;
+          const pipY = lcdY + 56;
+          const filled = p < st.activeStepIdx;
+          const isPeakPip = p >= 3;
+          roundRectPath(pipX, pipY, 24, 14, 4);
+          ctx.fillStyle = filled ? (isPeakPip ? C_VERMILION : C_COBALT) : "#D1CEC4";
+          ctx.fill();
+          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = filled ? C_CHARCOAL : C_HAIRLINE;
+          ctx.stroke();
+        }
+
+        // Vertical divider inside LCD
+        const divX = lcdX + 240;
+        ctx.beginPath();
+        ctx.moveTo(divX, lcdY + 18);
+        ctx.lineTo(divX, lcdY + lcdH - 18);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        // Right side inside LCD: Large tabular dB readout
+        const dbStr = formatDb(st.dbValue);
+        ctx.font = `600 54px ${FONT_MONO}`;
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.isPeak ? C_VERMILION : C_CHARCOAL;
+        drawTabularText(dbStr, lcdX + lcdW - 96, lcdY + lcdH / 2 + 2, 34, "right");
+
+        // Unit label "dB"
+        ctx.font = `600 22px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("dB", lcdX + lcdW - 28, lcdY + lcdH / 2 + 10);
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

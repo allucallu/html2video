@@ -1,0 +1,540 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Before-After Split-Screen Comparison Slider</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Handle & crisp light tone
+      const C_STONE      = "#E5E3DC"; // Recessed wells
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes & graded contrast
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Muted ticks
+      const C_VERMILION  = "#E63B2E"; // Wipe divider & focal graded accent
+      const C_COBALT     = "#2563EB"; // Graded secondary accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 10.0; // Exact 10s deterministic seamless loop
+
+      // Centered comparison studio console in 2560x1440 with generous safe margins
+      const MOD_W = 1480;
+      const MOD_H = 860;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 540
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 290
+      const MOD_R = 34;
+      const PAD_X = 42;
+
+      // Recessed split viewport inside console
+      const VP_X = MOD_X + PAD_X;
+      const VP_Y = MOD_Y + 122;
+      const VP_W = MOD_W - PAD_X * 2; // 1396
+      const VP_H = MOD_H - 164;       // 696
+      const VP_R = 20;
+
+      // Exact cubic-bezier solver for Emil Kowalski curves
+      function cubicBezier(p1x, p1y, p2x, p2y) {
+        const cx = 3 * p1x;
+        const bx = 3 * (p2x - p1x) - cx;
+        const ax = 1 - cx - bx;
+        const cy = 3 * p1y;
+        const by = 3 * (p2y - p1y) - cy;
+        const ay = 1 - cy - by;
+        const sx = (t) => ((ax * t + bx) * t + cx) * t;
+        const sy = (t) => ((ay * t + by) * t + cy) * t;
+        const dx = (t) => (3 * ax * t + 2 * bx) * t + cx;
+        return (x) => {
+          if (x <= 0) return 0;
+          if (x >= 1) return 1;
+          let t = x;
+          for (let i = 0; i < 6; i++) {
+            const err = sx(t) - x;
+            const d = dx(t);
+            if (Math.abs(err) < 1e-6 || Math.abs(d) < 1e-6) break;
+            t -= err / d;
+          }
+          return sy(Math.max(0, Math.min(1, t)));
+        };
+      }
+
+      const easeOutStrong   = cubicBezier(0.23, 1, 0.32, 1);
+      const easeInOutStrong = cubicBezier(0.77, 0, 0.175, 1);
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function seg(sec, t0, t1) {
+        return clamp01((sec - t0) / (t1 - t0));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      function computeState(sec) {
+        let split = 0.50; // 0..1 normalized horizontal position
+        let isDragging = 0;
+        let pressAmt = 0;
+
+        if (sec >= 0.55 && sec < 3.55) {
+          pressAmt = Math.sin(seg(sec, 0.55, 0.80) * Math.PI);
+          isDragging = easeOutStrong(seg(sec, 0.58, 0.80)) * (1 - easeOutStrong(seg(sec, 2.95, 3.30)));
+          const u = easeOutStrong(seg(sec, 0.72, 2.95));
+          split = lerp(0.50, 0.82, u);
+        } else if (sec >= 3.55 && sec < 7.05) {
+          pressAmt = Math.sin(seg(sec, 3.55, 3.80) * Math.PI);
+          isDragging = easeOutStrong(seg(sec, 3.55, 3.78)) * (1 - easeOutStrong(seg(sec, 6.45, 6.80)));
+          const u = easeInOutStrong(seg(sec, 3.65, 6.40));
+          split = lerp(0.82, 0.18, u);
+        } else if (sec >= 7.05 && sec < 9.55) {
+          isDragging = easeOutStrong(seg(sec, 7.05, 7.28)) * (1 - easeOutStrong(seg(sec, 9.15, 9.48)));
+          const u = easeInOutStrong(seg(sec, 7.12, 9.35));
+          split = lerp(0.18, 0.50, u);
+        }
+
+        return {
+          split,
+          isDragging,
+          pressAmt
+        };
+      }
+
+      // Draw the shared Swiss studio optical calibration composition in either RAW/LOG or FINAL/GRADED palette
+      function drawCalibrationScene(graded) {
+        const cx = VP_X + VP_W / 2;
+        const cy = VP_Y + VP_H / 2 - 12;
+
+        // Scene palette: flat desaturated LOG-C vs crisp high-contrast GRADED REC.709
+        const bg      = graded ? "#1E1F22" : "#D5D3CB";
+        const gridCol = graded ? "#2D3036" : "#C6C4BC";
+        const ringCol = graded ? "#F4F3EE" : "#9E9C94";
+        const subCol  = graded ? "#8B9099" : "#B5B3AB";
+        const acc1    = graded ? C_VERMILION : "#B2ACA2";
+        const acc2    = graded ? C_COBALT : "#A4A7AC";
+        const cardBg  = graded ? "#282A2F" : "#CBC9C1";
+
+        // Background
+        ctx.fillStyle = bg;
+        ctx.fillRect(VP_X, VP_Y, VP_W, VP_H);
+
+        // Precision architectural grid
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = gridCol;
+        const step = 64;
+        for (let x = VP_X + step; x < VP_X + VP_W; x += step) {
+          ctx.beginPath();
+          ctx.moveTo(x, VP_Y);
+          ctx.lineTo(x, VP_Y + VP_H);
+          ctx.stroke();
+        }
+        for (let y = VP_Y + step; y < VP_Y + VP_H; y += step) {
+          ctx.beginPath();
+          ctx.moveTo(VP_X, y);
+          ctx.lineTo(VP_X + VP_W, y);
+          ctx.stroke();
+        }
+
+        // Center optical target rings
+        ctx.beginPath();
+        ctx.arc(cx, cy, 210, 0, TWO_PI);
+        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = subCol;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, 148, 0, TWO_PI);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = ringCol;
+        ctx.stroke();
+
+        // Bold Swiss focal circle (flat muted gray in LOG, vivid Vermilion in GRADED!)
+        ctx.beginPath();
+        ctx.arc(cx, cy, 86, 0, TWO_PI);
+        ctx.fillStyle = acc1;
+        ctx.fill();
+
+        // Inner high-contrast geometric eye
+        ctx.beginPath();
+        ctx.arc(cx, cy, 34, 0, TWO_PI);
+        ctx.fillStyle = bg;
+        ctx.fill();
+
+        // Orthogonal crosshair ticks
+        ctx.strokeStyle = ringCol;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cx - 260, cy); ctx.lineTo(cx - 168, cy);
+        ctx.moveTo(cx + 168, cy); ctx.lineTo(cx + 260, cy);
+        ctx.moveTo(cx, cy - 245); ctx.lineTo(cx, cy - 168);
+        ctx.moveTo(cx, cy + 168); ctx.lineTo(cx, cy + 245);
+        ctx.stroke();
+
+        // Flanking Cobalt / Architectural Calibration Bars
+        roundRectPath(cx - 430, cy - 92, 118, 184, 14);
+        ctx.fillStyle = cardBg;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = subCol;
+        ctx.stroke();
+
+        roundRectPath(cx - 410, cy - 72, 78, 36, 6);
+        ctx.fillStyle = acc2;
+        ctx.fill();
+
+        for (let i = 0; i < 4; i++) {
+          ctx.fillStyle = i % 2 === 0 ? ringCol : subCol;
+          ctx.fillRect(cx - 410, cy - 16 + i * 24, 78 - i * 12, 10);
+        }
+
+        // Right geometric balance block
+        roundRectPath(cx + 312, cy - 92, 118, 184, 14);
+        ctx.fillStyle = cardBg;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = subCol;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx + 371, cy - 28, 34, 0, TWO_PI);
+        ctx.fillStyle = acc2;
+        ctx.fill();
+
+        roundRectPath(cx + 332, cy + 32, 78, 36, 6);
+        ctx.fillStyle = ringCol;
+        ctx.fill();
+
+        // Bottom 10-step tonal calibration chart (dramatically shows LOG vs GRADED dynamic range!)
+        const chipCount = 10;
+        const chipW = 72;
+        const chipH = 26;
+        const chipGap = 10;
+        const stripW = chipCount * chipW + (chipCount - 1) * chipGap;
+        const stripX = cx - stripW / 2;
+        const stripY = VP_Y + VP_H - 64;
+
+        for (let c = 0; c < chipCount; c++) {
+          const f = c / (chipCount - 1);
+          // LOG compresses luma into narrow mid-gray (145..205); GRADED expands full 24..244!
+          const luma = graded
+            ? Math.round(24 + f * 220)
+            : Math.round(148 + f * 58);
+          roundRectPath(stripX + c * (chipW + chipGap), stripY, chipW, chipH, 5);
+          ctx.fillStyle = `rgb(${luma},${luma},${Math.max(0, luma - 2)})`;
+          ctx.fill();
+          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = gridCol;
+          ctx.stroke();
+        }
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const st = computeState(sec);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 56;
+        const ledX = MOD_X + PAD_X + 10;
+
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7, 0, TWO_PI);
+        ctx.fillStyle = st.isDragging > 0.2 ? C_VERMILION : C_CHARCOAL;
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("COMPARE / WIPE", ledX + 22, headY + 1);
+
+        // Center-left mode comparison tags
+        const tagX = ledX + 250;
+        roundRectPath(tagX, headY - 16, 118, 32, 8);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("RAW · LOG", tagX + 59, headY + 1);
+
+        ctx.fillStyle = C_SLATE_DIM;
+        ctx.fillText("→", tagX + 136, headY + 1);
+
+        roundRectPath(tagX + 154, headY - 16, 134, 32, 8);
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fill();
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fillText("FINAL · 709", tagX + 154 + 67, headY + 1);
+
+        // Right-aligned live tabular SPLIT percentage LCD well
+        const lcdW = 196;
+        const lcdH = 42;
+        const lcdX = MOD_X + MOD_W - PAD_X - lcdW;
+        const lcdY = headY - lcdH / 2;
+        roundRectPath(lcdX, lcdY, lcdW, lcdH, 10);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = st.isDragging > 0.2 ? C_VERMILION : C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("SPLIT", lcdX + 18, headY + 1);
+
+        const pctStr = String(Math.round(st.split * 100)).padStart(2, " ") + "%";
+        ctx.font = `600 20px ${FONT_MONO}`;
+        ctx.fillStyle = st.isDragging > 0.2 ? C_VERMILION : C_CHARCOAL;
+        drawTabularText(pctStr, lcdX + lcdW - 20, headY + 1, 13.5, "right");
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 98);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 98);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. RECESSED SPLIT-SCREEN VIEWPORT (Clip-path Wipe!)
+        const splitX = VP_X + st.split * VP_W;
+
+        ctx.save();
+        roundRectPath(VP_X, VP_Y, VP_W, VP_H, VP_R);
+        ctx.clip();
+
+        // Left clipped region: BEFORE (RAW / LOG-C)
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(VP_X, VP_Y, splitX - VP_X, VP_H);
+        ctx.clip();
+        drawCalibrationScene(false);
+        ctx.restore();
+
+        // Right clipped region: AFTER (FINAL / GRADED)
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(splitX, VP_Y, VP_X + VP_W - splitX, VP_H);
+        ctx.clip();
+        drawCalibrationScene(true);
+        ctx.restore();
+
+        // Floating Corner Badges inside viewport
+        const bdgY = VP_Y + 24;
+        // BEFORE badge (top-left)
+        if (splitX > VP_X + 160) {
+          roundRectPath(VP_X + 24, bdgY, 128, 34, 10);
+          ctx.fillStyle = C_ALABASTER;
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = C_SLATE;
+          ctx.stroke();
+          ctx.font = `700 13px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = C_SLATE;
+          ctx.fillText("BEFORE · LOG", VP_X + 24 + 64, bdgY + 18);
+        }
+
+        // AFTER badge (top-right)
+        if (splitX < VP_X + VP_W - 168) {
+          roundRectPath(VP_X + VP_W - 156, bdgY, 132, 34, 10);
+          ctx.fillStyle = C_COBALT;
+          ctx.fill();
+          ctx.font = `700 13px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = C_ALABASTER;
+          ctx.fillText("AFTER · FINAL", VP_X + VP_W - 156 + 66, bdgY + 18);
+        }
+
+        // Vertical Wipe Divider Line (Signal Vermilion #E63B2E)
+        ctx.beginPath();
+        ctx.moveTo(splitX, VP_Y);
+        ctx.lineTo(splitX, VP_Y + VP_H);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = C_VERMILION;
+        ctx.stroke();
+
+        // Machined Center Tactile Grip Handle (< | >)
+        const hCY = VP_Y + VP_H / 2 - 12;
+        const hR = 34;
+        const hScale = 1 - st.pressAmt * 0.08 + st.isDragging * 0.04;
+
+        ctx.save();
+        ctx.translate(splitX, hCY);
+        ctx.scale(hScale, hScale);
+        ctx.translate(-splitX, -hCY);
+
+        // Outer ring
+        ctx.beginPath();
+        ctx.arc(splitX, hCY, hR, 0, TWO_PI);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = st.isDragging > 0.2 ? C_VERMILION : C_CHARCOAL;
+        ctx.stroke();
+
+        // Left & Right Chevrons inside handle
+        ctx.lineWidth = 2.8;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = st.isDragging > 0.2 ? C_VERMILION : C_CHARCOAL;
+
+        // Left chevron
+        ctx.beginPath();
+        ctx.moveTo(splitX - 8, hCY - 9);
+        ctx.lineTo(splitX - 16, hCY);
+        ctx.lineTo(splitX - 8, hCY + 9);
+        ctx.stroke();
+
+        // Right chevron
+        ctx.beginPath();
+        ctx.moveTo(splitX + 8, hCY - 9);
+        ctx.lineTo(splitX + 16, hCY);
+        ctx.lineTo(splitX + 8, hCY + 9);
+        ctx.stroke();
+
+        // Center vertical datum line inside handle
+        ctx.beginPath();
+        ctx.moveTo(splitX, hCY - 11);
+        ctx.lineTo(splitX, hCY + 11);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        ctx.restore();
+        ctx.restore(); // end viewport clip
+
+        // Crisp outer viewport border
+        roundRectPath(VP_X, VP_Y, VP_W, VP_H, VP_R);
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

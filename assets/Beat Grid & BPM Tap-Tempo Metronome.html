@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Beat Grid & BPM Tap-Tempo Metronome</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #00FF00;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #00FF00;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Tactile Studio Hardware & Swiss Control
+      const C_CHROMA     = "#00FF00"; // Solid Chroma Key background
+      const C_ALABASTER  = "#F4F3EE"; // Primary hardware body
+      const C_PAPER      = "#FAF9F5"; // Keycap & beat pad face
+      const C_STONE      = "#E5E3DC"; // Recessed bays & wells
+      const C_STONE_DEEP = "#D4D1C7"; // Pendulum groove
+      const C_HAIRLINE   = "#C9C6BC"; // Precision dividers
+      const C_CHARCOAL   = "#18181A"; // Primary strokes & text
+      const C_SLATE      = "#6E6D68"; // Secondary labels
+      const C_SLATE_DIM  = "#A7A59E"; // Inactive LEDs
+      const C_VERMILION  = "#E63B2E"; // Downbeat (Beat 1) accent
+      const C_COBALT     = "#2563EB"; // Quarter-beats (2-4) & TAP accent
+
+      const FONT_SANS = '"Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif';
+      const FONT_MONO = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 8.0; // Exact 16 beats (4 bars x 4 beats @ 0.5s/beat) seamless loop
+
+      // Centered tempo hardware module in 2560x1440 with generous safe margins
+      const MOD_W = 860;
+      const MOD_H = 740;
+      const MOD_X = (LOGICAL_W - MOD_W) / 2; // 850
+      const MOD_Y = (LOGICAL_H - MOD_H) / 2; // 350
+      const MOD_R = 36;
+      const PAD_X = 42;
+
+      function clamp01(v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+
+      function roundRectPath(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.lineTo(x + w - rr, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+        ctx.lineTo(x + w, y + h - rr);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+        ctx.lineTo(x + rr, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+        ctx.lineTo(x, y + rr);
+        ctx.quadraticCurveTo(x, y, x + rr, y);
+        ctx.closePath();
+      }
+
+      function drawTabularText(text, x, y, step, align) {
+        const len = text.length;
+        let startX = x;
+        if (align === "right") startX = x - (len - 1) * step;
+        else if (align === "center") startX = x - ((len - 1) * step) / 2;
+        ctx.textAlign = "center";
+        for (let i = 0; i < len; i++) {
+          ctx.fillText(text[i], startX + i * step, y);
+        }
+      }
+
+      // Target BPM per beat index (0..15) — steps cleanly during TAP bars (Bar 2 up, Bar 4 back to 120.0)
+      const BPM_BY_BEAT = [
+        120.0, 120.0, 120.0, 120.0, // Bar 1: 120.0 BPM
+        122.0, 124.0, 126.0, 128.0, // Bar 2: TAP tempo up
+        128.0, 128.0, 128.0, 128.0, // Bar 3: Hold 128.0 BPM
+        126.0, 124.0, 122.0, 120.0  // Bar 4: TAP tempo back to 120.0 BPM
+      ];
+
+      function computeState(sec, phase) {
+        const beatDur = 0.5; // 16 beats across 8.0s
+        const beatFloat = sec / beatDur;
+        const beatIdx = Math.floor(beatFloat) % 16; // 0..15
+        const beatFrac = beatFloat - Math.floor(beatFloat); // 0..1 within current beat
+        const barNum = Math.floor(beatIdx / 4) + 1; // 1..4
+        const stepInBar = beatIdx % 4; // 0..3 (0 = Downbeat 1)
+
+        // Crisp exponential decay envelope on each beat hit
+        const beatPulse = Math.exp(-5.5 * beatFrac);
+        const popScale = Math.sin(clamp01(beatFrac / 0.28) * Math.PI) * Math.exp(-3.5 * beatFrac);
+
+        // Smooth alternate/yoyo pendulum (-1 = left bumper on even beats, +1 = right bumper on odd beats)
+        // At t=0 (beat 0): -cos(0) = -1 (left bumper). At t=0.5 (beat 1): -cos(pi) = +1 (right bumper).
+        // At t=8.0: -cos(16*pi) = -1 (exact t=0!)
+        const pendPos = -Math.cos(beatFloat * Math.PI); // -1 .. +1
+        const leftHit = (beatIdx % 2 === 0) ? beatPulse : 0;
+        const rightHit = (beatIdx % 2 === 1) ? beatPulse : 0;
+
+        // TAP keycap actively pressed rhythmically during Bar 2 (beats 4..7) & Bar 4 (beats 12..15)
+        const isTapBar = (barNum === 2 || barNum === 4);
+        const tapPress = isTapBar ? Math.sin(clamp01(beatFrac / 0.34) * Math.PI) : 0;
+        const bpm = BPM_BY_BEAT[beatIdx];
+
+        return {
+          beatIdx,
+          barNum,
+          stepInBar,
+          beatPulse,
+          popScale,
+          pendPos,
+          leftHit,
+          rightHit,
+          isTapBar,
+          tapPress,
+          bpm
+        };
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+        const st = computeState(sec, phase);
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid Chroma Key background (#00FF00)
+        ctx.fillStyle = C_CHROMA;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Main Tactile Squircle Hardware Chassis
+        roundRectPath(MOD_X, MOD_Y, MOD_W, MOD_H, MOD_R);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Subtle machined inner bevel
+        roundRectPath(MOD_X + 12, MOD_Y + 12, MOD_W - 24, MOD_H - 24, MOD_R - 10);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#DEDCD4";
+        ctx.stroke();
+
+        // 3. TOP HEADER BAR
+        const headY = MOD_Y + 58;
+        const ledX = MOD_X + PAD_X + 10;
+        const beatAccent = st.stepInBar === 0 ? C_VERMILION : C_COBALT;
+
+        // Beat-synced master LED
+        ctx.beginPath();
+        ctx.arc(ledX, headY, 7 + st.beatPulse * 1.5, 0, TWO_PI);
+        ctx.fillStyle = st.beatPulse > 0.25 ? beatAccent : C_CHARCOAL;
+        ctx.fill();
+
+        ctx.font = `700 22px ${FONT_SANS}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("TEMPO / SYNC", ledX + 22, headY + 1);
+
+        // Right header badges: 4/4 | LINK
+        const rightEnd = MOD_X + MOD_W - PAD_X;
+        roundRectPath(rightEnd - 82, headY - 16, 82, 32, 16);
+        ctx.fillStyle = st.isTapBar ? C_COBALT : C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = st.isTapBar ? C_COBALT : C_HAIRLINE;
+        ctx.stroke();
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.isTapBar ? C_ALABASTER : C_SLATE;
+        ctx.fillText(st.isTapBar ? "TAP IN" : "LOCK", rightEnd - 41, headY + 1);
+
+        roundRectPath(rightEnd - 156, headY - 16, 64, 32, 8);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText("4/4", rightEnd - 124, headY + 1);
+
+        // Header bottom rule
+        ctx.beginPath();
+        ctx.moveTo(MOD_X + PAD_X, MOD_Y + 100);
+        ctx.lineTo(MOD_X + MOD_W - PAD_X, MOD_Y + 100);
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // 4. FOUR-BEAT SEQUENCER PAD ROW (1 · 2 · 3 · 4)
+        const seqX = MOD_X + PAD_X;
+        const seqY = MOD_Y + 132;
+        const seqW = MOD_W - PAD_X * 2; // 776
+        const seqH = 196;
+
+        roundRectPath(seqX, seqY, seqW, seqH, 22);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        const padGap = 20;
+        const padMargin = 24;
+        const padW = (seqW - padMargin * 2 - padGap * 3) / 4; // 167
+        const padH = 148;
+        const padY = seqY + (seqH - padH) / 2;
+
+        for (let b = 0; b < 4; b++) {
+          const px = seqX + padMargin + b * (padW + padGap);
+          const isActive = st.stepInBar === b;
+          const isDownbeat = b === 0;
+          const padCol = isDownbeat ? C_VERMILION : C_COBALT;
+          const pScale = isActive ? 1 + st.popScale * 0.045 : 1.0;
+
+          ctx.save();
+          ctx.translate(px + padW / 2, padY + padH / 2);
+          ctx.scale(pScale, pScale);
+          ctx.translate(-(px + padW / 2), -(padY + padH / 2));
+
+          roundRectPath(px, padY, padW, padH, 16);
+          ctx.fillStyle = C_PAPER;
+          ctx.fill();
+          if (isActive) {
+            ctx.globalAlpha = 0.86 + 0.14 * st.beatPulse;
+            ctx.fillStyle = padCol;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+          }
+          ctx.lineWidth = isActive ? 3 : 2;
+          ctx.strokeStyle = isActive ? C_CHARCOAL : C_HAIRLINE;
+          ctx.stroke();
+
+          // Top LED bar inside pad
+          roundRectPath(px + padW / 2 - 18, padY + 18, 36, 7, 3.5);
+          ctx.fillStyle = isActive ? C_ALABASTER : C_STONE_DEEP;
+          ctx.fill();
+
+          // Large beat numeral (1..4)
+          ctx.font = `700 44px ${FONT_MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = isActive ? C_ALABASTER : C_CHARCOAL;
+          ctx.fillText(String(b + 1), px + padW / 2, padY + padH / 2 + 8);
+
+          // Tiny sub-label
+          ctx.font = `600 11px ${FONT_MONO}`;
+          ctx.fillStyle = isActive ? C_ALABASTER : C_SLATE;
+          ctx.fillText(isDownbeat ? "DOWN" : "BEAT", px + padW / 2, padY + padH - 22);
+          ctx.restore();
+        }
+
+        // 5. HORIZONTAL PENDULUM / BEAT-BAR RAIL (Alternate / yoyo)
+        const railX = seqX;
+        const railY = seqY + seqH + 28;
+        const railW = seqW;
+        const railH = 96;
+        const railMidY = railY + railH / 2;
+
+        roundRectPath(railX, railY, railW, railH, 20);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = C_HAIRLINE;
+        ctx.stroke();
+
+        const trackStart = railX + 52;
+        const trackEnd = railX + railW - 52;
+        const trackMid = (trackStart + trackEnd) / 2;
+        const halfSpan = (trackEnd - trackStart) / 2;
+
+        // Recessed pendulum groove
+        roundRectPath(trackStart, railMidY - 5, trackEnd - trackStart, 10, 5);
+        ctx.fillStyle = C_STONE_DEEP;
+        ctx.fill();
+
+        // Center & quarter ticks along pendulum rail
+        for (let k = -2; k <= 2; k++) {
+          const tx = trackMid + (k / 2) * halfSpan;
+          ctx.beginPath();
+          ctx.moveTo(tx, railMidY - 18);
+          ctx.lineTo(tx, railMidY + 18);
+          ctx.lineWidth = k === 0 ? 2.2 : 1.5;
+          ctx.strokeStyle = k === 0 ? C_SLATE : C_SLATE_DIM;
+          ctx.stroke();
+        }
+
+        // Left & Right End-Stop Bumpers (flash crisp Cobalt/Vermilion on exact beat impact!)
+        const drawBumper = (bx, hitAmt, col) => {
+          roundRectPath(bx - 6, railMidY - 24, 12, 48, 6);
+          ctx.fillStyle = C_SLATE_DIM;
+          ctx.fill();
+          if (hitAmt > 0.05) {
+            ctx.save();
+            ctx.globalAlpha = hitAmt;
+            ctx.fillStyle = col;
+            ctx.fill();
+            ctx.restore();
+          }
+        };
+        drawBumper(trackStart - 16, st.leftHit, beatAccent);
+        drawBumper(trackEnd + 16, st.rightHit, beatAccent);
+
+        // Oscillating Pendulum Puck
+        const puckX = trackMid + st.pendPos * halfSpan;
+        ctx.beginPath();
+        ctx.arc(puckX, railMidY, 22, 0, TWO_PI);
+        ctx.fillStyle = st.beatPulse > 0.35 ? beatAccent : C_CHARCOAL;
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_ALABASTER;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(puckX, railMidY, 5.5, 0, TWO_PI);
+        ctx.fillStyle = C_ALABASTER;
+        ctx.fill();
+
+        // 6. BOTTOM SPLIT ROW: BPM READOUT LCD + TACTILE "TAP" KEYCAP
+        const botY = railY + railH + 28;
+        const botH = MOD_Y + MOD_H - botY - 40; // ~216 -> clean ~186
+        const lcdW = 478;
+        const tapW = seqW - lcdW - 22; // 276
+
+        // Left Recessed BPM LCD Well
+        roundRectPath(seqX, botY, lcdW, botH, 22);
+        ctx.fillStyle = C_STONE;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = st.isTapBar ? C_COBALT : C_HAIRLINE;
+        ctx.stroke();
+
+        // LCD Top Meta Row
+        ctx.font = `600 13px ${FONT_MONO}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("MASTER TEMPO", seqX + 28, botY + 34);
+
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_CHARCOAL;
+        ctx.fillText(`BAR 0${st.barNum} · BEAT ${st.stepInBar + 1}`, seqX + lcdW - 28, botY + 34);
+
+        // Large Tabular BPM Readout
+        const bpmStr = st.bpm.toFixed(1);
+        ctx.font = `600 68px ${FONT_MONO}`;
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.isTapBar ? C_COBALT : C_CHARCOAL;
+        drawTabularText(bpmStr, seqX + lcdW - 118, botY + botH / 2 + 22, 42, "right");
+
+        ctx.font = `600 22px ${FONT_MONO}`;
+        ctx.textAlign = "right";
+        ctx.fillStyle = C_SLATE;
+        ctx.fillText("BPM", seqX + lcdW - 28, botY + botH / 2 + 34);
+
+        // Right Tactile Physical "TAP" Keycap
+        const tapX = seqX + lcdW + 22;
+        ctx.save();
+        const tScale = 1 - st.tapPress * 0.065;
+        const tDy = st.tapPress * 4.5;
+        ctx.translate(tapX + tapW / 2, botY + botH / 2 + tDy);
+        ctx.scale(tScale, tScale);
+        ctx.translate(-(tapX + tapW / 2), -(botY + botH / 2));
+
+        roundRectPath(tapX, botY, tapW, botH, 22);
+        ctx.fillStyle = C_PAPER;
+        ctx.fill();
+        if (st.tapPress > 0.05) {
+          ctx.globalAlpha = st.tapPress * 0.92;
+          ctx.fillStyle = C_COBALT;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = C_CHARCOAL;
+        ctx.stroke();
+
+        // Top LED indicator inside TAP keycap
+        ctx.beginPath();
+        ctx.arc(tapX + tapW / 2, botY + 32, 6, 0, TWO_PI);
+        ctx.fillStyle = st.tapPress > 0.35 ? C_ALABASTER : (st.isTapBar ? C_COBALT : C_SLATE_DIM);
+        ctx.fill();
+
+        // Bold TAP label
+        ctx.font = `700 38px ${FONT_SANS}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = st.tapPress > 0.45 ? C_ALABASTER : C_CHARCOAL;
+        ctx.fillText("TAP", tapX + tapW / 2, botY + botH / 2 + 8);
+
+        ctx.font = `600 12px ${FONT_MONO}`;
+        ctx.fillStyle = st.tapPress > 0.45 ? C_ALABASTER : C_SLATE;
+        ctx.fillText("TEMPO KEY", tapX + tapW / 2, botY + botH - 28);
+        ctx.restore();
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(() => {
+          if (startTs === null) render(0);
+        });
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

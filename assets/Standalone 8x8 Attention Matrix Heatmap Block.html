@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Standalone 8x8 Attention Matrix Heatmap Block</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      max-width: calc(100vh * 16 / 9);
+      max-height: calc(100vw * 9 / 16);
+      background-color: #000000;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="3840" height="2160"></canvas>
+  <script>
+    (() => {
+      "use strict";
+
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d", { alpha: false });
+
+      // Logical 2K design space (2560x1440) rendered to native 4K backing buffer (3840x2160)
+      const LOGICAL_W = 2560;
+      const LOGICAL_H = 1440;
+      const SCALE = canvas.width / LOGICAL_W; // 1.5x exact for 4K
+
+      // Palette: Precision Lab Telemetry & Industrial Instrumentation
+      const C_BG = "#000000";
+      const C_CHALK = "#ECECE6";
+      const C_PEWTER = "#8A9094";
+      const C_GRAPHITE = "#3A3F45";
+      const C_GRAPHITE_DIM = "#202428";
+      const C_ORANGE = "#FF5C1A";
+
+      const TWO_PI = Math.PI * 2;
+      const LOOP_SEC = 8.0; // Exact periodic 8s seamless loop
+
+      // Isolated 8x8 Matrix geometry centered in 2560x1440 (zero text, zero HUD panels)
+      const N = 8;
+      const CELL = 66;
+      const GAP = 14;
+      const PITCH = CELL + GAP;              // 80px
+      const GRID_SIZE = N * CELL + (N - 1) * GAP; // 626px
+      const GRID_X = (LOGICAL_W - GRID_SIZE) / 2; // 967px
+      const GRID_Y = (LOGICAL_H - GRID_SIZE) / 2; // 407px
+
+      // Pure deterministic Transformer attention weight field (exact 2*PI period)
+      function sampleAttentionWeight(row, col, phase) {
+        // Stronger diagonal self-attention + periodic multi-head wave interference
+        const diagBoost = Math.exp(-Math.abs(row - col) * 0.65) * 0.34;
+        const w1 = 0.5 + 0.5 * Math.sin((row * 0.72 + col * 0.58) - phase * 2);
+        const w2 = 0.5 + 0.5 * Math.cos((row * 1.15 - col * 0.92) + phase * 1 + 0.7);
+        const w3 = 0.5 + 0.5 * Math.sin((row + col) * 0.95 - phase * 3 - 0.3);
+        const val = diagBoost + 0.34 * w1 + 0.24 * w2 + 0.14 * w3;
+        return Math.max(0, Math.min(1, val));
+      }
+
+      function drawCornerBrackets(x, y, w, h, len, color, lw) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(x, y + len); ctx.lineTo(x, y); ctx.lineTo(x + len, y);
+        ctx.moveTo(x + w - len, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + len);
+        ctx.moveTo(x, y + h - len); ctx.lineTo(x, y + h); ctx.lineTo(x + len, y + h);
+        ctx.moveTo(x + w - len, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - len);
+        ctx.stroke();
+      }
+
+      function render(timeMs) {
+        const sec = ((timeMs / 1000) % LOOP_SEC + LOOP_SEC) % LOOP_SEC;
+        const phase = (sec / LOOP_SEC) * TWO_PI;
+
+        // Smooth periodic cosine row scanner (0 -> 7 -> 0 over 8s, zero jump at seam)
+        const scanRowFloat = 3.5 - 3.5 * Math.cos(phase);
+        const scanY = GRID_Y + scanRowFloat * PITCH + CELL / 2;
+
+        ctx.save();
+        ctx.scale(SCALE, SCALE);
+
+        // 1. Solid #000000 Background (Screen / Add / Luma Matte)
+        ctx.fillStyle = C_BG;
+        ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+        // 2. Optical Corner Brackets & Axis Calibration Ticks (hugging matrix only)
+        const pad = 26;
+        drawCornerBrackets(
+          GRID_X - pad,
+          GRID_Y - pad,
+          GRID_SIZE + pad * 2,
+          GRID_SIZE + pad * 2,
+          20,
+          C_CHALK,
+          2
+        );
+
+        // Minimal geometric index ticks on top & left (no text)
+        for (let i = 0; i < N; i++) {
+          const cx = GRID_X + i * PITCH + CELL / 2;
+          const cy = GRID_Y + i * PITCH + CELL / 2;
+          const rowDist = Math.abs(i - scanRowFloat);
+          const isScanRow = rowDist < 0.65;
+
+          // Top column tick
+          ctx.strokeStyle = C_GRAPHITE;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(cx, GRID_Y - 14);
+          ctx.lineTo(cx, GRID_Y - 6);
+          ctx.stroke();
+
+          // Left row tick (highlights Safety Orange when scanner passes)
+          ctx.strokeStyle = isScanRow ? C_ORANGE : C_GRAPHITE;
+          ctx.lineWidth = isScanRow ? 2.5 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(GRID_X - 16, cy);
+          ctx.lineTo(GRID_X - 6, cy);
+          ctx.stroke();
+        }
+
+        // 3. 8x8 Attention Weight Cells
+        for (let r = 0; r < N; r++) {
+          const y = GRID_Y + r * PITCH;
+          const distToScan = Math.abs(r - scanRowFloat);
+          const scanBoost = Math.max(0, 1 - distToScan / 1.15); // 0..1 proximity boost
+
+          for (let c = 0; c < N; c++) {
+            const x = GRID_X + c * PITCH;
+            const baseW = sampleAttentionWeight(r, c, phase);
+            const w = Math.min(1, baseW + scanBoost * 0.14);
+
+            // 4-tier optical density hierarchy + Safety Orange for peak weights
+            let fillCol = C_GRAPHITE_DIM;
+            let alpha = 0.72;
+
+            if (w >= 0.80) {
+              fillCol = C_ORANGE;
+              alpha = 0.95;
+            } else if (w >= 0.62) {
+              fillCol = C_CHALK;
+              alpha = 0.88;
+            } else if (w >= 0.42) {
+              fillCol = C_PEWTER;
+              alpha = 0.55;
+            } else if (w >= 0.26) {
+              fillCol = C_GRAPHITE;
+              alpha = 0.65;
+            }
+
+            ctx.fillStyle = fillCol;
+            ctx.globalAlpha = alpha;
+            ctx.fillRect(x, y, CELL, CELL);
+            ctx.globalAlpha = 1;
+
+            // Crisp hairline outline on low/mid cells or peak cells
+            ctx.strokeStyle = w >= 0.80 ? C_CHALK : C_GRAPHITE_DIM;
+            ctx.lineWidth = w >= 0.80 ? 1.5 : 1;
+            ctx.strokeRect(x + 0.5, y + 0.5, CELL - 1, CELL - 1);
+
+            // Micro center datum pip on high-attention peak cells when scanned
+            if (w >= 0.80 && scanBoost > 0.2) {
+              ctx.fillStyle = C_CHALK;
+              ctx.globalAlpha = scanBoost;
+              ctx.fillRect(x + CELL / 2 - 4, y + CELL / 2 - 4, 8, 8);
+              ctx.globalAlpha = 1;
+            }
+          }
+        }
+
+        // 4. Horizontal Optical Row Scanner Hairline & Side Pointers
+        ctx.strokeStyle = C_ORANGE;
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.moveTo(GRID_X - 24, scanY);
+        ctx.lineTo(GRID_X + GRID_SIZE + 24, scanY);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+
+        // Left & right micro-pointer triangles riding the scanner beam
+        ctx.fillStyle = C_ORANGE;
+        ctx.beginPath();
+        ctx.moveTo(GRID_X - 24, scanY);
+        ctx.lineTo(GRID_X - 34, scanY - 5);
+        ctx.lineTo(GRID_X - 34, scanY + 5);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.moveTo(GRID_X + GRID_SIZE + 24, scanY);
+        ctx.lineTo(GRID_X + GRID_SIZE + 34, scanY - 5);
+        ctx.lineTo(GRID_X + GRID_SIZE + 34, scanY + 5);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      // Deterministic frame hooks for render engines
+      window.renderAt = (seconds) => render(seconds * 1000);
+      window.renderAtTime = (t) => render(t * 1000);
+      window.renderFrame = (frameIndex, totalFrames) => render(((frameIndex / totalFrames) * LOOP_SEC) * 1000);
+      window.DURATION_SEC = LOOP_SEC;
+      window.LOOP_DURATION = LOOP_SEC;
+      window.TOTAL_FRAMES = Math.round(LOOP_SEC * 30);
+      window.assetReady = true;
+
+      let startTs = null;
+      function tick(ts) {
+        if (startTs === null) startTs = ts;
+        render(ts - startTs);
+        requestAnimationFrame(tick);
+      }
+
+      render(0);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
