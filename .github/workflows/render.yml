@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       asset:
-        description: 'Target render: "all" (seluruh 15 aset), "swiss" (5 aset Swiss Editorial), "neobrutalist" atau "archival" (10 aset Neo-Brutalist Archival), atau nama file / kata kunci pencarian spesifik'
+        description: 'Target render: "all" (seluruh aset di folder assets/), atau nama file / kata kunci pencarian spesifik'
         required: false
         default: 'all'
       duration:
@@ -52,10 +52,6 @@ jobs:
           if [ -z "$ASSET_INPUT" ] || [ "$ASSET_INPUT" = "all" ]; then
             # Ambil seluruh file .html di folder assets/
             FILES=$(find assets -maxdepth 1 -name "*.html" -type f | sort)
-          elif [ "$ASSET_INPUT" = "swiss" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*52-Week*" -o -name "*Editorial Quarter*" -o -name "*Horizontal Annual*" -o -name "*Quarterly Performance*" -o -name "*Radial 365-Day*" \) -type f | sort)
-          elif [ "$ASSET_INPUT" = "neobrutalist" ] || [ "$ASSET_INPUT" = "archival" ]; then
-            FILES=$(find assets -maxdepth 1 \( -name "*Archival*" -o -name "*Compact Corner*" -o -name "*Mechanical Split-Flap*" -o -name "*Punch-Card*" -o -name "*Stacked Archival*" -o -name "*Stamp-In*" -o -name "*Tear-Off*" \) -type f | sort)
           else
             # Single asset atau pola kustom
             if [ -f "$ASSET_INPUT" ]; then
